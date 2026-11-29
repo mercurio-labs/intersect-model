@@ -38,7 +38,7 @@ impl<'input> BorrowedEvaluationSession<'input> {
         // Admit the actual NEW holder before self_cell/observer allocation.
         // Six words cover the cell/observer ownership records in logical units;
         // this remains cumulative logical retention, not total RSS accounting.
-        let root_bytes = crate::logical_size!((ScopedSources<'_>, ScopedState<'_>), 1288)
+        let root_bytes = crate::logical_size!((ScopedSources<'_>, ScopedState<'_>), 1312)
             .saturating_add(6 * crate::logical_size::LOGICAL_WORD);
         observation.retain_storage(root_bytes).map_err(|message| {
             crate::semantic_bindings::Error::new(

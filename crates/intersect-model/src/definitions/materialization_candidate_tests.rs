@@ -87,6 +87,7 @@ fn fixture(
     let mut state = MaterializationContext {
         source_inventory: None,
         reuse_compiler_type_inputs: false,
+        unconverted_datatypes: super::super::UnconvertedDatatypes::Strict,
         pending_revision: None,
         progress: AssemblyProgress::Empty,
         readonly_xml: Default::default(),
@@ -693,7 +694,7 @@ impl OwnedReportFixture {
                 state,
                 observation: &observation,
             };
-            let result = preparation.advance(&mut context);
+            let result = preparation.advance(&mut context, None);
             context.state.set_class(preparation);
             result
         })
@@ -1034,6 +1035,7 @@ fn owned_driver_resumes_completed_reports_without_losing_inherited_operations() 
                 crate::definitions::schema::SharedRuntimeSourceArrayTarget,
             >::default(),
             &ParserObservation::new(&operation),
+            super::super::UnconvertedDatatypes::Strict,
         )
         .unwrap();
     assert!(

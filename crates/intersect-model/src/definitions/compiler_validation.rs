@@ -433,7 +433,7 @@ impl<'schema> LoweredSchemaValidation<'schema> {
                 // Its operation-group resolver is still a synchronous boundary.
                 if self.projected_operations {
                     observation.preparation(source, |context| {
-                        schema.resolve_native_operation_groups(self.class, context)
+                        schema.resolve_native_operation_groups(self.class, context, true)
                     })?;
                 }
                 self.stage = Stage::FeaturesBegin;
@@ -693,6 +693,7 @@ mod tests {
             BTreeMap::new(),
             None,
             SchemaLoweringPolicy {
+                unconverted_datatypes: UnconvertedDatatypes::Strict,
                 validate_projected_operations: false,
                 move_feature_declarations: move_fields,
                 constructor_contracts: vec![],
@@ -913,6 +914,7 @@ mod tests {
                     BTreeMap::new(),
                     None,
                     SchemaLoweringPolicy {
+                        unconverted_datatypes: UnconvertedDatatypes::Strict,
                         validate_projected_operations: false,
                         move_feature_declarations: move_fields,
                         constructor_contracts: vec![],

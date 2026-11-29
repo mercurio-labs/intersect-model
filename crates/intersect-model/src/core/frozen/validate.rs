@@ -8,6 +8,7 @@ use super::{
     metamodel::{ClassId, FeatureId, FeatureKind, Metamodel},
     model::{ModelData, ObjId, Slot},
 };
+use crate::core::storage::ResolvedReferenceOccurrences;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 
@@ -19,6 +20,7 @@ struct Rows<'a> {
     mm: &'a Metamodel,
     data: &'a ModelData,
     delegated: Option<&'a dyn Fn(ClassId, FeatureId) -> bool>,
+    occurrences: Option<&'a ResolvedReferenceOccurrences>,
     problems: Vec<Violation>,
     /// Attribute validators are pure functions of (feature definition,
     /// value); interned scalars repeat heavily, so each distinct pair is
@@ -48,6 +50,7 @@ impl<'a> Rows<'a> {
             mm,
             data,
             delegated,
+            occurrences: None,
             problems: Vec::new(),
             checked: HashSet::default(),
             opposite_edges: Vec::new(),
@@ -195,10 +198,18 @@ impl<'a> Rows<'a> {
                         }
                     }
                     if info.unique && info.many && has_duplicate(items) {
-                        problems.push(Violation::Duplicate {
-                            object: name(data, index),
-                            feature: mm.feature_name(*feature).to_owned(),
-                        });
+                        let owner = data.strings.resolve(header.id);
+                        let member = mm.feature_name(*feature);
+                        let permitted = info.kind == FeatureKind::Reference
+                            && self.occurrences.is_some_and(|resolved| {
+                                repeats_resolved(data, items, resolved, owner, member)
+                            });
+                        if !permitted {
+                            problems.push(Violation::Duplicate {
+                                object: owner.to_owned(),
+                                feature: member.to_owned(),
+                            });
+                        }
                     }
                 }
             }
@@ -214,8 +225,18 @@ pub(super) fn validate(
     data: &ModelData,
     delegated: Option<&dyn Fn(ClassId, FeatureId) -> bool>,
 ) -> Result<Vec<(u32, u32)>, Diagnostics> {
+    validate_with_occurrences(mm, data, delegated, None)
+}
+
+pub(super) fn validate_with_occurrences(
+    mm: &Metamodel,
+    data: &ModelData,
+    delegated: Option<&dyn Fn(ClassId, FeatureId) -> bool>,
+    occurrences: Option<&ResolvedReferenceOccurrences>,
+) -> Result<Vec<(u32, u32)>, Diagnostics> {
     let mut containers = vec![(NONE, NONE); data.headers.len()];
     let mut rows = Rows::new(mm, data, delegated, true);
+    rows.occurrences = occurrences;
     for index in 0..data.headers.len() {
         rows.check(index, &mut |problems, owner, feature, target| {
             let entry = &mut containers[target.index()];
@@ -390,4 +411,20 @@ fn has_duplicate(items: &[Slot]) -> bool {
         ids.sort_unstable();
         ids.windows(2).any(|w| w[0] == w[1])
     }
+}
+
+fn repeats_resolved(
+    data: &ModelData,
+    items: &[Slot],
+    occurrences: &ResolvedReferenceOccurrences,
+    owner: &str,
+    feature: &str,
+) -> bool {
+    let mut seen = HashSet::<_, FxBuild>::default();
+    items.iter().enumerate().all(|(index, item)| match item {
+        Slot::Ref(target) if !seen.insert(*target) => data.header(*target).is_some_and(|header| {
+            occurrences.matches(owner, feature, index, data.strings.resolve(header.id))
+        }),
+        _ => true,
+    })
 }

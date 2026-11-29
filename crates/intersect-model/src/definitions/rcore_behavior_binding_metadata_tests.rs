@@ -533,7 +533,7 @@ fn model_query_driver_preserves_frozen_projection_identities_and_errors_with_fre
                 &requested[0],
                 name,
                 resources.clone(),
-                ParseLimits { source_bytes: 1 },
+                ParseLimits::default(),
                 quantum,
             );
             assert_eq!(outcome.unwrap(), expected, "case {case}");
@@ -579,21 +579,14 @@ fn model_query_driver_rechecks_default_sources_before_receiver_and_never_reuses_
             expression: expression.clone(),
             name: name.into(),
         }
-        .resolve(
-            &invalid,
-            ParseLimits {
-                source_bytes: 400_000,
-            },
-        );
+        .resolve(&invalid, ParseLimits::default());
         assert!(expected.is_err());
         let (observed, _, _) = model_drive(
             &invalid,
             &expression,
             name,
             resources.clone(),
-            ParseLimits {
-                source_bytes: 400_000,
-            },
+            ParseLimits::default(),
             3,
         );
         assert_eq!(observed.unwrap(), expected);

@@ -380,6 +380,228 @@ fn checked_rcore_package_prepares_model_metadata_and_reads_without_text()
 }
 
 #[test]
+fn date_conversion_policy_is_scoped_to_each_model_invocation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use intersect_model::definitions::{
+        conversion::ConversionRegistry,
+        scalars::date::{Calendar, DateFields, ECORE_POLICY, ZoneResolver},
+    };
+    use serde_json::json;
+
+    struct FixedZone(i32);
+
+    impl ZoneResolver for FixedZone {
+        fn resolve(
+            &self,
+            _: &str,
+            _: DateFields,
+            _: Calendar,
+        ) -> Result<Option<(i32, usize)>, String> {
+            Ok(None)
+        }
+
+        fn resolve_unzoned(&self, _: DateFields, _: Calendar) -> Result<Option<i32>, String> {
+            Ok(Some(self.0))
+        }
+    }
+
+    let package = intersect_model::compile_rcore(
+        r#"rcore 1; package dates version "1";
+        metamodel "urn:dates" prefix d {
+            datatype DateAlias instanceClass "java.util.Date" {}
+            class Root {
+                attr builtin: EDate [0,1];
+                attr named: DateAlias [0,1];
+            }
+        }"#,
+    )?;
+    let schema = package.schema();
+    let root = schema.language_class_key("Root")?;
+    let date = "1970-01-01T00:00:00.123";
+    let east = ConversionRegistry::default().with_date_policy(ECORE_POLICY, &FixedZone(60));
+    let west = ConversionRegistry::default().with_date_policy(ECORE_POLICY, &FixedZone(-60));
+    let alias = schema
+        .datatypes
+        .values()
+        .find(|datatype| datatype.name() == "DateAlias")
+        .unwrap();
+    for (policy, expected) in [
+        (None, "123"),
+        (Some(&east), "-3599877"),
+        (Some(&west), "3600123"),
+    ] {
+        let builtin = schema.parse_runtime_attribute(root, "builtin", date, policy)?;
+        let named = schema.parse_runtime_attribute(root, "named", date, policy)?;
+        assert_eq!(builtin["milliseconds"], json!(expected));
+        assert_eq!(
+            alias.validate_value(&serde_json::from_value(named)?)?,
+            &builtin
+        );
+    }
+    let explicit = schema.parse_runtime_attribute(
+        root,
+        "builtin",
+        "1970-01-01T00:00:00.123 +0000",
+        Some(&east),
+    )?;
+    assert_eq!(explicit["milliseconds"], json!("123"));
+    Ok(())
+}
+
+#[test]
+fn explicit_opaque_deferral_keeps_defaults_and_value_checks_separate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use intersect_model::core::api::{BasicModel, ModelEdit};
+    use serde_json::{Value, json};
+
+    let prepare = |published_default: &str| {
+        let source = DefinitionSource::new(
+            "memory:/opaque-policy.rcore",
+            SourceKind::Rcore,
+            format!(
+                r#"rcore 1; package opaque version "1";
+                metamodel "urn:opaque-policy" prefix o {{
+                    datatype Token instanceClass "example.Opaque" {{}}
+                    class Root {{
+                        attr one: Token [0,1] {published_default};
+                        attr many: Token [0,*];
+                    }}
+                }}"#
+            ),
+        );
+        let bundle = DefinitionBundle {
+            version: 1,
+            sources: vec![source],
+            namespaces: vec![],
+        };
+        let selection = StructureSelection {
+            bundle: &bundle,
+            entry: &bundle.sources[0].id,
+            namespace: "urn:opaque-policy",
+            materialized_types: &[],
+        };
+        assert!(
+            CompiledStructure::prepare(
+                selection,
+                DeclarationCollection::None,
+                PhysicalInputCapture::None,
+                None,
+                ParseLimits::default(),
+            )
+            .is_err()
+        );
+        CompiledStructure::prepare_with_deferred_opaque_attributes(
+            selection,
+            DeclarationCollection::None,
+            PhysicalInputCapture::None,
+            None,
+            ParseLimits::default(),
+        )
+        .map(CompiledStructure::into_schema)
+    };
+
+    let schema = prepare("")?;
+    let root = schema.language_class_key("Root")?.to_owned();
+    assert_eq!(schema.classes[&root].features["one"].default, Value::Null);
+    assert_eq!(schema.classes[&root].features["many"].default, json!([]));
+    assert!(schema.conversion_contracts.is_empty());
+    let mut model = BasicModel::new(schema)?;
+    model.create("root", &root, "memory:/instance")?;
+    model.validate()?;
+    assert!(model.set("root", "one", json!("payload")).is_err());
+    assert!(model.set("root", "many", json!(["payload"])).is_err());
+    model.validate()?;
+    assert!(prepare(r#"default "authored""#).is_err());
+    Ok(())
+}
+
+#[test]
+fn canonical_eobject_preserves_operation_signature_identity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use intersect_model::definitions::{
+        compiler::standard_datatype_source,
+        generic_types::{RuntimeType, Type},
+        operations::ParameterType,
+        resources::{DeclarationId, ResourceSet},
+        schema::eobject_reference_top_declaration,
+    };
+    use intersect_model::migration::migrate_ecore_bundle_with_limits;
+
+    let namespace = "urn:eobject-operations";
+    let standard = standard_datatype_source();
+    let mut source = DefinitionSource::new(
+        "memory:/eobject-operations.ecore",
+        SourceKind::Ecore,
+        r##"<ecore:EPackage xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            name="user" nsPrefix="user" nsURI="urn:eobject-operations">
+          <eClassifiers xsi:type="ecore:EClass" name="Owner">
+            <eOperations name="echo" eType="ecore:EClass http://www.eclipse.org/emf/2002/Ecore#//EObject">
+              <eParameters name="value" eType="ecore:EClass http://www.eclipse.org/emf/2002/Ecore#//EObject"/>
+            </eOperations>
+          </eClassifiers>
+        </ecore:EPackage>"##,
+    );
+    source.dependencies.push(standard.id.clone());
+    let targets = [(source.id.clone(), "memory:/eobject-operations.rcore".into())].into();
+    let bundle = DefinitionBundle {
+        version: 1,
+        sources: vec![source, standard],
+        namespaces: vec![],
+    };
+    let migrated = migrate_ecore_bundle_with_limits(bundle, &targets, ParseLimits::default())?;
+    let bundle = migrated
+        .converted
+        .ok_or_else(|| format!("{:?}", migrated.reports))?;
+    let entry = &bundle.sources[0].id;
+    let owner = ResourceSet::new(&bundle)?.resolve(entry, "#//Owner")?;
+    let owner = RuntimeType::new(Type::Classifier {
+        declaration: owner,
+        arguments: vec![],
+        raw: false,
+    })?;
+    let compiled = CompiledStructure::prepare(
+        StructureSelection {
+            bundle: &bundle,
+            entry,
+            namespace,
+            materialized_types: std::slice::from_ref(&owner),
+        },
+        DeclarationCollection::Classifiers,
+        PhysicalInputCapture::Retain,
+        None,
+        ParseLimits::default(),
+    )?;
+    let schema = compiled.schema();
+    let owner = schema.language_class_key("Owner")?;
+    assert_eq!(schema.classes.len(), 1);
+    let operations = schema.effective_operations(owner)?;
+    let [echo] = operations.as_slice() else {
+        panic!("Expected only the declared operation")
+    };
+    let echo = echo.operation;
+    let expected = ParameterType::Classifier {
+        declaration: eobject_reference_top_declaration()?,
+    };
+    assert_eq!(
+        schema.operation_signature(echo)?.parameters,
+        vec![expected.clone()]
+    );
+    let result = echo.result.target.as_ref().expect("EObject result");
+    assert_eq!(schema.operation_parameter_type(result)?, expected);
+
+    let mut invalid = schema.clone();
+    invalid.reference_top = None;
+    assert!(invalid.operation_parameter_type(result).is_err());
+    invalid.reference_top = Some(DeclarationId {
+        source: bundle.sources[0].id.clone(),
+        path: vec![0],
+    });
+    assert!(invalid.operation_parameter_type(result).is_err());
+    Ok(())
+}
+
+#[test]
 fn canonical_reference_transaction_keeps_checked_owner_and_restores_uncommitted_context()
 -> Result<(), Box<dyn std::error::Error>> {
     use intersect_model::definitions::model_definition::StructureContext;

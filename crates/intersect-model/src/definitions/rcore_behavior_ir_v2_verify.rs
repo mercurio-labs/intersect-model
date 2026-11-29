@@ -1016,9 +1016,9 @@ fn instruction_type(
             } else {
                 operand == &TypeNode::Scalar(Scalar::String)
             };
-            if !valid || target != &TypeNode::Scalar(Scalar::String) {
+            if !valid || target != &TypeNode::Scalar(text.result()) {
                 return Err(invalid(
-                    "text primitive has invalid operand or result types",
+                    "scalar primitive has invalid operand or result types",
                     None,
                 ));
             }

@@ -206,6 +206,30 @@ impl<'a> CompiledStructure<'a> {
             declarations,
             capture,
             conversions,
+            false,
+            &ParserObservation::new(&context),
+            limits,
+        )
+    }
+
+    /// Prepare an imported structure while deferring opaque datatype conversion.
+    /// Authored defaults and non-null values still require the exact provider.
+    /// Model validation checks multiplicity independently of conversion.
+    pub fn prepare_with_deferred_opaque_attributes(
+        selection: StructureSelection<'a>,
+        declarations: DeclarationCollection,
+        capture: PhysicalInputCapture,
+        conversions: Option<&ConversionRegistry<'_>>,
+        limits: ParseLimits,
+    ) -> Result<Self, ImportError> {
+        compiler::require_canonical_sources(selection.bundle)?;
+        let context = InvocationContext::default();
+        Self::compile(
+            selection,
+            declarations,
+            capture,
+            conversions,
+            true,
             &ParserObservation::new(&context),
             limits,
         )
@@ -233,6 +257,7 @@ impl<'a> CompiledStructure<'a> {
             declarations,
             capture,
             conversions,
+            false,
             &observation,
             limits,
         ))
@@ -243,6 +268,7 @@ impl<'a> CompiledStructure<'a> {
         collection: DeclarationCollection,
         capture: PhysicalInputCapture,
         conversions: Option<&ConversionRegistry<'_>>,
+        allow_deferred_opaque_attributes: bool,
         observation: &ParserObservation<'_, '_>,
         limits: ParseLimits,
     ) -> Result<Self, ImportError> {
@@ -257,6 +283,7 @@ impl<'a> CompiledStructure<'a> {
             conversions,
             selection_data,
             capture == PhysicalInputCapture::Retain,
+            allow_deferred_opaque_attributes,
             observation,
             limits,
         )?;

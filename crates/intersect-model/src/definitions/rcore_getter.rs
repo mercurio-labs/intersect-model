@@ -1,6 +1,7 @@
 //! Source-owned derived-feature contracts, compiled by the existing Rcore pipeline.
 use super::{
     bundle::{DefinitionBundle, SourceId, SourceSpan},
+    conversion::ConversionRegistry,
     ecore::ParseLimits,
     generic_types::RuntimeType,
     rcore_behavior::{
@@ -21,13 +22,26 @@ pub(crate) fn check_storage_feature(
     feature: &super::schema::Feature,
 ) -> Result<(), String> {
     let admitted = if feature.reference {
-        schema.classes.contains_key(&feature.target)
+        feature.datatype.is_none()
+            && schema.classes.contains_key(&feature.target)
             && schema.declarations.contains_key(&feature.target)
     } else {
-        feature.upper == 1 && matches!(feature.target.as_str(), "EString" | "EBoolean" | "ELong")
+        feature.upper == 1
+            && match &feature.datatype {
+                None => matches!(feature.target.as_str(), "EString" | "EBoolean" | "ELong"),
+                Some(declaration) => {
+                    schema
+                        .datatypes
+                        .get(&feature.target)
+                        .is_some_and(|datatype| {
+                            datatype.declaration() == declaration
+                                && datatype.application().is_none()
+                        })
+                }
+            }
     };
-    if !feature.derived || feature.datatype.is_some() || feature.unsettable || !admitted {
-        return Err("Source getter requires an admitted scalar or source-declared reference feature contract".into());
+    if !feature.derived || feature.unsettable || !admitted {
+        return Err("Source getter requires an admitted scalar, nominal datatype or source-declared reference feature contract".into());
     }
     Ok(())
 }
@@ -236,6 +250,16 @@ pub fn compile_getter(
     limits: &Limits,
     source_limits: ParseLimits,
 ) -> Result<VerifiedGetter, Vec<SyntaxDiagnostic>> {
+    compile_getter_with_context(bundle, entry, declaration, None, limits, source_limits)
+}
+pub(crate) fn compile_getter_with_context(
+    bundle: &DefinitionBundle,
+    entry: &SourceId,
+    declaration: usize,
+    conversions: Option<&ConversionRegistry<'_>>,
+    limits: &Limits,
+    source_limits: ParseLimits,
+) -> Result<VerifiedGetter, Vec<SyntaxDiagnostic>> {
     let diagnostic = |span: &SourceSpan, message: String| {
         vec![SyntaxDiagnostic {
             span: span.clone(),
@@ -243,7 +267,7 @@ pub fn compile_getter(
         }]
     };
     let (report, resources) =
-        rcore_behavior::checking::check_with_resources(bundle, entry, None, source_limits)?;
+        rcore_behavior::checking::check_with_resources(bundle, entry, conversions, source_limits)?;
     let selected = select_source_getter(&report, entry, declaration)?;
     let feature = selected.feature;
     let provider = selected.provider;
@@ -266,7 +290,7 @@ pub fn compile_getter(
         limits,
     )
     .map_err(|e| diagnostic(&selected.span, e.to_string()))?;
-    let executable = rcore_behavior::function_lowering::compile_function_with_source_limits(
+    let executable = rcore_behavior::function_lowering::compile_function_with_context(
         bundle,
         entry,
         &EntrySelection {
@@ -274,6 +298,7 @@ pub fn compile_getter(
             types: vec![],
             arguments: vec![],
         },
+        conversions,
         limits,
         source_limits,
     )?;
@@ -283,7 +308,8 @@ pub fn compile_getter(
         .get(program.entry.0 as usize)
         .ok_or_else(|| diagnostic(&selected.span, "Missing verified getter entry".into()))?;
     let mut table = TypeTable::default();
-    let mut models = ModelTypes::with_source_resources(bundle, None, source_limits, resources);
+    let mut models =
+        ModelTypes::with_source_resources(bundle, conversions, source_limits, resources);
     let wanted = ir_v2::import_types(&expected, &mut table, &mut models, limits)
         .map_err(|e| diagnostic(&selected.span, e.to_string()))?;
     let found = ir_v2::import_types(&program.types, &mut table, &mut models, limits)

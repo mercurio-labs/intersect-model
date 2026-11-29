@@ -87,6 +87,7 @@ impl SchemaBuilder {
                     interface_type: false,
                     parents: Vec::new(),
                     feature_order: Vec::new(),
+                    non_resolving_references: Default::default(),
                     feature_declarations: BTreeMap::new(),
                     operations: Vec::new(),
                     name: name.into(),

@@ -1,5 +1,5 @@
-//! Handwritten exact decimal coefficient/scale transport and Java 17 lexical rules.
-use super::{Builtin, canonical_integer, decimal_digit};
+//! Handwritten exact Ecore decimal coefficient and scale conversion.
+use super::{canonical_integer, decimal_digit};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,10 +15,10 @@ pub(super) fn parse(text: &str) -> Result<Value, String> {
     let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (
             mantissa,
-            Builtin::EInt
-                .parse(exponent)?
-                .as_i64()
-                .ok_or("Invalid decimal exponent")?,
+            // Fractional digits can bring a larger exponent into the scale domain.
+            canonical_integer(exponent)?
+                .parse::<i64>()
+                .map_err(|_| "Decimal exponent out of range")?,
         ),
         None => (unsigned, 0),
     };
@@ -98,4 +98,29 @@ pub(super) fn format(value: &Value) -> Result<String, String> {
         }
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format, parse};
+    use serde_json::json;
+
+    #[test]
+    fn decimal_exponent_is_checked_against_the_resulting_scale() {
+        for (text, coefficient, scale) in [
+            ("123e+2147483648", "123", i32::MIN),
+            ("1.0e2147483649", "10", i32::MIN),
+            ("0e-2147483647", "0", i32::MAX),
+        ] {
+            let value = parse(text).unwrap();
+            assert_eq!(
+                value,
+                json!({"kind": "decimal", "coefficient": coefficient, "scale": scale})
+            );
+            assert_eq!(parse(&format(&value).unwrap()).unwrap(), value);
+        }
+        for text in ["123e+2147483649", "1.0e2147483650", "0e-2147483648"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
 }

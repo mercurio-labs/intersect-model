@@ -57,15 +57,16 @@ pub(crate) fn index_with_limits(
     entry: &SourceId,
     limits: crate::definitions::ecore::ParseLimits,
 ) -> Result<Signatures, Vec<SyntaxDiagnostic>> {
-    index_with_resources(bundle, entry, limits).map(|(signatures, _)| signatures)
+    index_with_resources(bundle, entry, limits, None).map(|(signatures, _)| signatures)
 }
 
 pub(crate) fn index_with_resources(
     bundle: &DefinitionBundle,
     entry: &SourceId,
     limits: crate::definitions::ecore::ParseLimits,
+    conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
 ) -> Result<(Signatures, ResourceSet), Vec<SyntaxDiagnostic>> {
-    let (bound, resources) = bind_with_resources(bundle, entry, limits)?;
+    let (bound, resources) = bind_with_resources(bundle, entry, limits, conversions)?;
     index_prepared(bound, resources)
 }
 
@@ -611,6 +612,16 @@ async fn lower(
                         return Ok(Type::Datatype(id.clone()));
                     }
                     if arguments.is_empty() {
+                        // The pinned reflection surface already uses the
+                        // installed erased Class descriptor. The type checker
+                        // still requires its selected conversion provider.
+                        if id.source == *crate::definitions::compiler::standard_datatype_source_id()
+                            && crate::definitions::compiler::class_descriptor_datatype()?
+                                .declaration()
+                                == id
+                        {
+                            return Ok(Type::Datatype(id.clone()));
+                        }
                         return Err(
                             "Generic datatype annotations require explicit closed arguments".into(),
                         );
@@ -802,8 +813,9 @@ mod preparation_tests {
             let expected = serde_json::to_value(&expected).map_err(|e| e.to_string())?;
             let mut expected_polls = None;
             for quantum in [1, 3, 256] {
-                let (bound, resources) = bind_with_resources(&bundle, &id, Default::default())
-                    .map_err(|e| format!("{e:?}"))?;
+                let (bound, resources) =
+                    bind_with_resources(&bundle, &id, Default::default(), None)
+                        .map_err(|e| format!("{e:?}"))?;
                 let allocation = resources
                     .document(&id)
                     .ok()
@@ -835,8 +847,9 @@ mod preparation_tests {
                 assert_eq!(bundle.sources[0].text.as_ptr(), original);
             }
             for prefix in 0..expected_polls.ok_or("Missing signature poll count")? {
-                let (bound, resources) = bind_with_resources(&bundle, &id, Default::default())
-                    .map_err(|e| format!("{e:?}"))?;
+                let (bound, resources) =
+                    bind_with_resources(&bundle, &id, Default::default(), None)
+                        .map_err(|e| format!("{e:?}"))?;
                 let mut future = Box::pin(index_prepared_retained(bound, resources));
                 for _ in 0..prefix {
                     assert!(

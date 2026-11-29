@@ -85,6 +85,7 @@ const BUILTIN_VALUES: &[&str] = &[
     "hex",
     "identity",
     "resource",
+    "isUnresolved",
     "asType",
     "closure",
     "Some",
@@ -173,16 +174,17 @@ pub(crate) fn bind_with_limits(
     entry: &SourceId,
     limits: crate::definitions::ecore::ParseLimits,
 ) -> Result<BoundModules, Vec<SyntaxDiagnostic>> {
-    bind_with_resources(bundle, entry, limits).map(|(bound, _)| bound)
+    bind_with_resources(bundle, entry, limits, None).map(|(bound, _)| bound)
 }
 
 pub(crate) fn bind_with_resources(
     bundle: &DefinitionBundle,
     entry: &SourceId,
     limits: crate::definitions::ecore::ParseLimits,
+    conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
 ) -> Result<(BoundModules, ResourceSet), Vec<SyntaxDiagnostic>> {
     let (index, resources) = index_modules_with_resources(bundle, entry, limits)?;
-    bind_prepared(bundle, index, resources, limits)
+    bind_prepared(bundle, index, resources, limits, conversions)
 }
 
 pub(super) fn bind_prepared(
@@ -190,10 +192,12 @@ pub(super) fn bind_prepared(
     index: ModuleIndex,
     resources: ResourceSet,
     limits: crate::definitions::ecore::ParseLimits,
+    conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
 ) -> Result<(BoundModules, ResourceSet), Vec<SyntaxDiagnostic>> {
     let entry = index.entry.clone();
     let bridge = MetadataBridge::default();
-    let mut metadata = MetadataDriver::new(bundle, resources.clone(), limits);
+    let mut metadata =
+        MetadataDriver::with_conversions(bundle, resources.clone(), limits, conversions);
     let future = bind_prepared_retained(index, resources, bridge.clone());
     let mut future = std::pin::pin!(future);
     loop {
@@ -353,8 +357,9 @@ impl MetadataQuery {
                 })
             }
             Self::ModelFeature { expression, name } => {
-                let projection = super::model_types::ModelTypes::new(bundle)?
-                    .feature_projection(&expression, &name)?;
+                let projection =
+                    super::model_types::ModelTypes::with_source_limits(bundle, None, limits)?
+                        .feature_projection(&expression, &name)?;
                 Ok(Target::Feature(projection.declaration))
             }
             Self::ContractFeature {

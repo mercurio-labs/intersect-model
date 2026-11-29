@@ -148,6 +148,100 @@ fn pending_tree_rejects_multiple_owners_cycles_and_unresolved_containment() -> S
     }
     Ok(())
 }
+#[test]
+fn pending_tree_checks_revision_bound_derived_ownership() -> StorageResult<()> {
+    struct Aliases<'a> {
+        revision: &'a str,
+        child: &'a str,
+    }
+    impl DerivedValues for Aliases<'_> {
+        fn schema_revision(&self) -> Option<&str> {
+            Some(self.revision)
+        }
+        fn supports(&self, _: &str, feature: &str) -> bool {
+            feature == "aliases"
+        }
+        fn read(
+            &self,
+            _: &dyn ModelRead,
+            id: &str,
+            _: &str,
+            budget: &mut QueryBudget,
+        ) -> StorageResult<serde_json::Value> {
+            budget.charge()?;
+            Ok(if id == "middle" {
+                json!([self.child])
+            } else {
+                json!([])
+            })
+        }
+    }
+    let package = crate::compile_rcore(SOURCE).map_err(|error| error.to_string())?;
+    let schema = package.schema();
+    let mut store = graph(schema)?;
+    let leaf = schema.class_key_for_type(&target(schema, "Leaf")?)?;
+    atomic(&mut store, |store| {
+        store.create_element(schema, "implicit", leaf, "memory:tree", 0, 0)?;
+        store.create_element(schema, "foreign", leaf, "memory:other", 0, 0)
+    })?;
+    let baseline = export(&store)?;
+    let provider = Aliases {
+        revision: &schema.revision,
+        child: "implicit",
+    };
+    let mut budget = QueryBudget::new(1_000_000);
+    let tree =
+        PendingContainmentIndex::prepare_with_derived(&store, schema, &provider, &mut budget)?;
+    assert!(!tree.has_derived_aliases());
+    assert_eq!(
+        tree.page(
+            "implicit",
+            ContainmentNavigation::Container,
+            &target(schema, "Node")?,
+            0,
+            &InvocationContext::default(),
+        )?,
+        Some("middle".into())
+    );
+    assert_eq!(export(&store)?, baseline);
+    let used = budget.reads;
+    PendingContainmentIndex::prepare_with_derived(
+        &store,
+        schema,
+        &provider,
+        &mut QueryBudget::new(used),
+    )?;
+    assert!(
+        PendingContainmentIndex::prepare_with_derived(
+            &store,
+            schema,
+            &provider,
+            &mut QueryBudget::new(used - 1),
+        )
+        .is_err()
+    );
+    for (revision, child, message) in [
+        ("stale", "implicit", "another schema revision"),
+        (&schema.revision, "leaf", "Multiple containment owners"),
+        (&schema.revision, "root", "Containment cycle"),
+        (&schema.revision, "foreign", "another resource"),
+        (&schema.revision, "missing", "absent or unavailable"),
+    ] {
+        let provider = Aliases { revision, child };
+        let result = PendingContainmentIndex::prepare_with_derived(
+            &store,
+            schema,
+            &provider,
+            &mut QueryBudget::new(1_000_000),
+        );
+        assert!(
+            matches!(result, Err(error) if error.contains(message)),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
 fn malformed_derived_edge(store: &mut FrozenStore) -> StorageResult<crate::core::model::Model> {
     let mut model = export(store)?;
     assert!(

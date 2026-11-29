@@ -39,6 +39,9 @@ pub enum FastError {
 pub trait FastRead {
     fn metamodel(&self) -> &Metamodel;
     fn class(&self, obj: ObjId) -> Option<ClassId>;
+    fn is_unresolved(&self, _: ObjId) -> bool {
+        false
+    }
     fn value(&self, obj: ObjId, feature: FeatureId) -> Result<Option<LinkValue<'_>>, LinkError>;
     fn item(
         &self,
@@ -935,11 +938,15 @@ impl Exec<'_> {
                     BinaryOp::Add => V::Int(fit(a.checked_add(*b))?),
                     BinaryOp::Subtract => V::Int(fit(a.checked_sub(*b))?),
                     BinaryOp::Multiply => V::Int(fit(a.checked_mul(*b))?),
+                    BinaryOp::Divide => V::Int(fit(a.checked_div(*b))?),
+                    // The general integer kernel computes the remainder before
+                    // narrowing. MIN % -1 is zero even when MIN / -1 overflows.
+                    BinaryOp::Remainder if *b == -1 => V::Int(0),
+                    BinaryOp::Remainder => V::Int(fit(a.checked_rem(*b))?),
                     BinaryOp::Less => V::Bool(a < b),
                     BinaryOp::LessEqual => V::Bool(a <= b),
                     BinaryOp::Greater => V::Bool(a > b),
                     BinaryOp::GreaterEqual => V::Bool(a >= b),
-                    // Division and remainder semantics stay with the VM.
                     _ => return Err(overflow),
                 }
             }
@@ -1060,7 +1067,11 @@ impl Exec<'_> {
                 V::Str(Rc::from(format!("{a}{b}")))
             }
             Ins::Text(op, value) => {
-                let text: Rc<str> = match (op, get(*value)?) {
+                let value = get(*value)?;
+                if let (TextOp::IsUnresolved, V::Obj(obj)) = (op, value) {
+                    return Ok(V::Bool(self.read.is_unresolved(*obj)));
+                }
+                let text: Rc<str> = match (op, value) {
                     (TextOp::Hex, V::Str(text)) => {
                         let mut hex = String::with_capacity(text.len() * 2);
                         for byte in text.bytes() {

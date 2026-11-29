@@ -9,19 +9,24 @@
 use crate::{
     core::{
         frozen::{
-            ClassId, DefaultItem, Defaults, FeatureId, FrozenError, ImplicitObject, ImplicitValue,
-            Implicits, Issue, LinkError, LinkValue, LinkView, Metamodel, ObjId, Resolver, Severity,
-            Validators,
+            ClassId, DefaultItem, Defaults, FeatureId, FeatureKind, FrozenError, ImplicitObject,
+            ImplicitValue, Implicits, Issue, LinkError, LinkValue, LinkView, Metamodel, ObjId,
+            ObjectIssue, Resolver, Severity, Validators,
         },
         query::QueryBudget,
     },
     definitions::{
-        bundle::DefinitionBundle, conversion::InvocationContext, generic_types::RuntimeType,
-        rcore_behavior::ir_v2::OwnershipOp, rcore_scope::VerifiedScope, resources::DeclarationId,
+        bundle::DefinitionBundle,
+        conversion::InvocationContext,
+        generic_types::RuntimeType,
+        rcore_behavior::{ir_v2::OwnershipOp, types::Scalar},
+        rcore_getter::VerifiedGetter,
+        rcore_scope::{ScopeBinding, VerifiedScope},
+        resources::DeclarationId,
         schema::MemberIdentity,
     },
     rcore_behavior_functions::{ExecutionContext, ExecutionLimits},
-    rcore_fast::{FastClasses, FastError, FastLimits, FastProgram, V},
+    rcore_fast::{FastClasses, FastError, FastLimits, FastMemo, FastProgram, FastRead, V},
     scope_runtime::{self, ScopePage, ScopeRead, ScopeSchema, ScopeValue},
     semantic_bindings::BorrowedBindingWork,
 };
@@ -34,6 +39,7 @@ use std::{
 
 #[cfg(feature = "components")]
 mod mounted;
+mod validation_proxies;
 
 /// Work allowance for one scope invocation. Budgets apply per resolution,
 /// not per evaluator step across the whole link phase.
@@ -42,6 +48,100 @@ pub const DEFAULT_SCOPE_BUDGET: usize = 1_000_000;
 /// Executor steps allowed to one scope, default or implicit binding run
 /// (`RcoreScopes::default_limits`).
 pub const DEFAULT_SCOPE_STEPS: usize = 5_000_000;
+
+/// A checked scalar getter prepared for one exact frozen metamodel. Reads
+/// use the bounded direct executor over the host's immutable model view.
+pub struct FrozenScalarGetter<'a> {
+    metamodel: &'a Metamodel,
+    receiver: ClassId,
+    program: FastProgram,
+}
+
+impl<'a> FrozenScalarGetter<'a> {
+    pub fn prepare(getter: &VerifiedGetter, metamodel: &'a Metamodel) -> Result<Self, FrozenError> {
+        use crate::definitions::rcore_behavior::ir_v2::TypeNode;
+
+        let image = getter.executable();
+        let program = image.program();
+        let result = program.functions[program.entry.0 as usize].result;
+        let supported = match program.types.get(result.0 as usize) {
+            Some(TypeNode::Scalar(Scalar::Bool | Scalar::String)) => true,
+            Some(TypeNode::Option(element)) => {
+                matches!(
+                    program.types.get(element.0 as usize),
+                    Some(TypeNode::Scalar(Scalar::String))
+                )
+            }
+            _ => false,
+        };
+        if !supported {
+            return Err(FrozenError::Scope(
+                "Frozen getter requires Bool, String or Option<String>".into(),
+            ));
+        }
+        let classes = FastClasses::default();
+        let schema = metamodel.schema();
+        let receiver = classes
+            .class(getter.receiver(), metamodel, schema)
+            .map_err(|reason| FrozenError::Scope(reason.into()))?;
+        let program = FastProgram::prepare_with(image, metamodel, schema, &classes)
+            .map_err(|reason| FrozenError::Scope(reason.into()))?;
+        Ok(Self {
+            metamodel,
+            receiver,
+            program,
+        })
+    }
+
+    pub fn read(
+        &self,
+        view: &LinkView<'_>,
+        id: &str,
+        limits: &ExecutionLimits,
+    ) -> Result<Value, FrozenError> {
+        if !std::ptr::eq(self.metamodel, view.metamodel()) {
+            return Err(FrozenError::Scope(
+                "Frozen getter requires the metamodel it was prepared against".into(),
+            ));
+        }
+        let object = view.lookup(id).ok_or(FrozenError::UnknownObject)?;
+        if !view
+            .class(object)
+            .is_some_and(|class| self.metamodel.is_a(class, self.receiver))
+        {
+            return Err(FrozenError::Scope(
+                "Frozen getter receiver has an incompatible type".into(),
+            ));
+        }
+        let limits = FastLimits {
+            steps: limits.scalar.max_steps,
+            call_depth: limits.max_frames,
+        };
+        let value = self
+            .program
+            .run(view, vec![V::Obj(object)], limits)
+            .map_err(|error| match error {
+                FastError::Pending => {
+                    FrozenError::Scope("Frozen getter read a pending reference".into())
+                }
+                FastError::Fallback(reason) => {
+                    FrozenError::Scope(format!("Frozen getter could not run: {reason}"))
+                }
+            })?;
+        let value = match &value {
+            V::Some(value) => value.as_ref(),
+            value => value,
+        };
+        match value {
+            V::Bool(value) => Ok(Value::Bool(*value)),
+            V::Str(value) => Ok(Value::String(value.to_string())),
+            V::None => Ok(Value::Null),
+            _ => Err(FrozenError::Scope(
+                "Frozen getter returned a value outside its scalar contract".into(),
+            )),
+        }
+    }
+}
 
 /// Which executor runs scope functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,13 +453,23 @@ impl RcoreScopes<'_> {
         owner: ObjId,
         spelling: Option<&str>,
     ) -> Result<Vec<ObjId>, FastError> {
+        let memo = view.phase_value::<FastMemo>();
+        self.run_reference_binding(program, target, view, owner, spelling, &memo)
+    }
+    fn run_reference_binding(
+        &self,
+        program: &FastProgram,
+        target: ClassId,
+        view: &dyn FastRead,
+        owner: ObjId,
+        spelling: Option<&str>,
+        memo: &FastMemo,
+    ) -> Result<Vec<ObjId>, FastError> {
         let arguments = match spelling {
             Some(spelling) => vec![V::Obj(owner), V::Str(Rc::from(spelling))],
             None => vec![V::Obj(owner)],
         };
-        // Pure call results are shared by every run in this view's phase.
-        let memo = view.phase_value::<crate::rcore_fast::FastMemo>();
-        let result = program.run_memo(view, arguments, self.fast_limits(), &memo)?;
+        let result = program.run_memo(view, arguments, self.fast_limits(), memo)?;
         let V::Seq(items) = result else {
             return Err(FastError::Fallback("scope result is not a sequence"));
         };
@@ -469,53 +579,179 @@ impl Validators for RcoreScopes<'_> {
         self.validators.is_empty()
     }
     fn issues(&self, view: &LinkView<'_>, obj: ObjId) -> Result<Vec<Issue>, FrozenError> {
-        let class = view.class(obj).ok_or(FrozenError::UnknownObject)?;
+        self.issues_on_read(view, obj, &view.phase_value::<FastMemo>())
+    }
+}
+
+impl RcoreScopes<'_> {
+    /// Validate selected constructed objects after reference resolution.
+    /// Missing targets retain their declared reference type for model
+    /// type tests. Access to properties of a missing target is unresolved.
+    /// The view and its temporary target handles never leave this call.
+    pub fn check_with_declared_proxy_types(
+        &self,
+        view: &LinkView<'_>,
+        objects: impl IntoIterator<Item = ObjId>,
+    ) -> Result<Vec<ObjectIssue>, FrozenError> {
+        let read = validation_proxies::ValidationProxyRead::new(view)?;
+        let memo = FastMemo::default();
         let mut issues = Vec::new();
-        for (receiver, route) in &self.validators {
-            if !view.metamodel().is_a(class, *receiver) {
-                continue;
+        for object in objects {
+            if view.class(object).is_none() {
+                return Err(FrozenError::UnknownObject);
             }
-            let fast = match (self.execution, &route.fast) {
-                (Execution::Fast | Execution::Shadow, Some(program)) => {
-                    let memo = view.phase_value::<crate::rcore_fast::FastMemo>();
-                    Some(
-                        program
-                            .run_memo(view, vec![V::Obj(obj)], self.fast_limits(), &memo)
-                            .and_then(|value| fast_issues(&value)),
-                    )
-                }
-                _ => None,
-            };
-            let found = match fast {
-                Some(Ok(found)) if self.execution != Execution::Shadow => {
-                    self.fast.set(self.fast.get() + 1);
-                    found
-                }
-                Some(Ok(found)) => {
-                    let vm = self.run_vm_validate(route.scope, view, obj)?;
-                    if vm != found {
-                        return Err(FrozenError::Scope(format!(
-                            "Direct executor disagrees with the VM: {found:?} vs {vm:?}"
-                        )));
-                    }
-                    self.fast.set(self.fast.get() + 1);
-                    vm
-                }
-                Some(Err(FastError::Pending)) => {
-                    return Err(FrozenError::Scope(
-                        "Validation read a pending reference".into(),
-                    ));
-                }
-                Some(Err(FastError::Fallback(reason))) => {
-                    self.deferred.set(self.deferred.get() + 1);
-                    *self.reasons.borrow_mut().entry(reason).or_insert(0) += 1;
-                    self.run_vm_validate(route.scope, view, obj)?
-                }
-                None => self.run_vm_validate(route.scope, view, obj)?,
-            };
-            issues.extend(found);
+            issues.extend(
+                self.issues_on_read(&read, object, &memo)?
+                    .into_iter()
+                    .map(|issue| ObjectIssue { object, issue }),
+            );
         }
         Ok(issues)
+    }
+
+    /// Visit each applicable validation binding in object and declaration
+    /// order, even when another binding cannot read the partial graph.
+    /// Selected proxy attributes can read the defaults declared in the
+    /// schema. Other reads on unresolved targets remain pending.
+    pub fn visit_declared_proxy_checks(
+        &self,
+        view: &LinkView<'_>,
+        objects: impl IntoIterator<Item = ObjId>,
+        default_features: &[FeatureId],
+        proxy_defaults: &[FeatureId],
+        mut observe: impl FnMut(ObjId, &ScopeBinding, Result<Vec<Issue>, FrozenError>),
+    ) -> Result<(), FrozenError> {
+        let mut read = validation_proxies::ValidationProxyRead::new(view)?;
+        read.select_proxy_defaults(proxy_defaults)?;
+        let objects: Vec<_> = objects.into_iter().collect();
+        let mut additions = BTreeMap::new();
+        let default_memo = FastMemo::default();
+        let mm = view.metamodel();
+        for feature in default_features {
+            let valid = mm
+                .feature_info(*feature)
+                .is_some_and(|info| info.kind != FeatureKind::Containment && !info.many);
+            let Some(route) = self.defaults.get(feature).filter(|_| valid) else {
+                return Err(FrozenError::Scope(
+                    "Partial validation needs a bound single-valued attribute or reference default"
+                        .into(),
+                ));
+            };
+            for &object in &objects {
+                let class = view.class(object).ok_or(FrozenError::UnknownObject)?;
+                if view.default_slot(object, class, *feature).is_none()
+                    || matches!(read.value(object, *feature), Ok(Some(LinkValue::Ref(_))))
+                {
+                    continue;
+                }
+                let value = self
+                    .default_on_read(&read, object, route, &default_memo)
+                    .and_then(|mut values| match values.pop() {
+                        None => Ok(None),
+                        Some(value)
+                            if values.is_empty()
+                                && match &value {
+                                    DefaultItem::Object(target) => view.class(*target).is_some(),
+                                    DefaultItem::Value(_) => true,
+                                } =>
+                        {
+                            Ok(Some(value))
+                        }
+                        _ => Err(FrozenError::Scope(
+                            "Invalid default for a single-valued partial validation slot".into(),
+                        )),
+                    });
+                match value {
+                    Ok(Some(value)) => {
+                        additions.insert((object, *feature), value);
+                    }
+                    Ok(None) => {}
+                    Err(error) => observe(object, route.scope.binding(), Err(error)),
+                }
+            }
+        }
+        read.install_defaults(additions);
+        let memo = FastMemo::default();
+        for object in objects {
+            let class = view.class(object).ok_or(FrozenError::UnknownObject)?;
+            for route in self.validation_routes(view.metamodel(), class) {
+                observe(
+                    object,
+                    route.scope.binding(),
+                    self.check_validation_route(&read, object, &memo, route),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn validation_routes(
+        &self,
+        metamodel: &Metamodel,
+        class: ClassId,
+    ) -> impl Iterator<Item = &Route<'_>> {
+        self.validators
+            .iter()
+            .filter_map(move |(receiver, route)| metamodel.is_a(class, *receiver).then_some(route))
+    }
+
+    fn issues_on_read(
+        &self,
+        view: &impl IndexedScopeRead,
+        obj: ObjId,
+        memo: &FastMemo,
+    ) -> Result<Vec<Issue>, FrozenError> {
+        let class = view.class(obj).ok_or(FrozenError::UnknownObject)?;
+        let mut issues = Vec::new();
+        for route in self.validation_routes(view.metamodel(), class) {
+            issues.extend(self.check_validation_route(view, obj, memo, route)?);
+        }
+        Ok(issues)
+    }
+
+    fn check_validation_route(
+        &self,
+        view: &impl IndexedScopeRead,
+        obj: ObjId,
+        memo: &FastMemo,
+        route: &Route<'_>,
+    ) -> Result<Vec<Issue>, FrozenError> {
+        let fast = match (self.execution, &route.fast) {
+            (Execution::Fast | Execution::Shadow, Some(program)) => Some(
+                program
+                    .run_memo(view, vec![V::Obj(obj)], self.fast_limits(), memo)
+                    .and_then(|value| fast_issues(&value)),
+            ),
+            _ => None,
+        };
+        let found = match fast {
+            Some(Ok(found)) if self.execution != Execution::Shadow => {
+                self.fast.set(self.fast.get() + 1);
+                found
+            }
+            Some(Ok(found)) => {
+                let vm = self.run_vm_validate(route.scope, view, obj)?;
+                if vm != found {
+                    return Err(FrozenError::Scope(format!(
+                        "Direct executor disagrees with the VM: {found:?} vs {vm:?}"
+                    )));
+                }
+                self.fast.set(self.fast.get() + 1);
+                vm
+            }
+            Some(Err(FastError::Pending)) => {
+                return Err(FrozenError::Scope(
+                    "Validation read a pending reference".into(),
+                ));
+            }
+            Some(Err(FastError::Fallback(reason))) => {
+                self.deferred.set(self.deferred.get() + 1);
+                *self.reasons.borrow_mut().entry(reason).or_insert(0) += 1;
+                self.run_vm_validate(route.scope, view, obj)?
+            }
+            None => self.run_vm_validate(route.scope, view, obj)?,
+        };
+        Ok(found)
     }
 }
 
@@ -524,12 +760,12 @@ impl RcoreScopes<'_> {
     fn run_vm_validate(
         &self,
         scope: &VerifiedScope,
-        view: &LinkView<'_>,
+        view: &impl IndexedScopeRead,
         owner: ObjId,
     ) -> Result<Vec<Issue>, FrozenError> {
         self.vm.set(self.vm.get() + 1);
         let owner_id = view.identity(owner).ok_or(FrozenError::UnknownObject)?;
-        let read = FrozenScopeRead { view };
+        let read = StoredScopeRead::new(view);
         let mut caller = QueryBudget::new(self.budget);
         let work = BorrowedBindingWork::bind(&mut caller);
         let value = scope_runtime::evaluate_read_function(
@@ -542,7 +778,19 @@ impl RcoreScopes<'_> {
             &self.limits,
             &work,
         )
-        .map_err(|error| FrozenError::Scope(error.to_string()))?;
+        .map_err(|error| {
+            let message = match &error {
+                scope_runtime::ScopeError::Execution(execution) => match &execution.span {
+                    Some(span) => format!(
+                        "{error} at {}:{}..{}",
+                        span.source.uri, span.start, span.end,
+                    ),
+                    None => error.to_string(),
+                },
+                _ => error.to_string(),
+            };
+            FrozenError::Scope(message)
+        })?;
         vm_issues(&value.data)
     }
 }
@@ -671,6 +919,18 @@ impl Defaults for RcoreScopes<'_> {
             .defaults
             .get(&feature)
             .ok_or_else(|| FrozenError::Scope("No default is bound to this feature".into()))?;
+        self.default_on_read(view, obj, route, &view.phase_value::<FastMemo>())
+    }
+}
+
+impl RcoreScopes<'_> {
+    fn default_on_read(
+        &self,
+        view: &dyn FastRead,
+        obj: ObjId,
+        route: &Route<'_>,
+        memo: &FastMemo,
+    ) -> Result<Vec<DefaultItem>, FrozenError> {
         let (Some(program), Some(target)) = (&route.fast, route.target) else {
             return Err(FrozenError::Scope(format!(
                 "Unsupported: default needs the direct executor ({})",
@@ -686,7 +946,7 @@ impl Defaults for RcoreScopes<'_> {
         };
         if route.scope.binding().attribute.is_none() {
             return self
-                .run_fast(program, target, view, obj, None)
+                .run_reference_binding(program, target, view, obj, None, memo)
                 .map(|found| found.into_iter().map(DefaultItem::Object).collect())
                 .map_err(failed);
         }
@@ -785,6 +1045,22 @@ impl<'v, R: IndexedScopeRead + ?Sized> StoredScopeRead<'v, R> {
 }
 
 impl<R: IndexedScopeRead + ?Sized> ScopeRead for StoredScopeRead<'_, R> {
+    fn is_unresolved(
+        &self,
+        object: &str,
+        observation: &InvocationContext<'_>,
+    ) -> Result<bool, String> {
+        observation.work(1)?;
+        Ok(self.view.is_unresolved(self.object(object)?))
+    }
+    fn resource<'a>(
+        &'a self,
+        object: &str,
+        observation: &InvocationContext<'_>,
+    ) -> Result<Option<&'a str>, String> {
+        observation.work(1)?;
+        Ok(self.view.resource(self.object(object)?))
+    }
     fn check(&self, observation: &InvocationContext<'_>) -> Result<(), String> {
         // The link view cannot change during the phase; only cancellation applies.
         observation.checkpoint()

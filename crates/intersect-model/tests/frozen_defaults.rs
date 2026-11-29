@@ -16,7 +16,7 @@ use intersect_model::{
 };
 use std::sync::Arc;
 
-// Classifier 1 is Relation; its features 0 and 1 are general and specific.
+// Classifier 1 is Relation; its features 0 through 3 are general, specific, label and labels.
 const SOURCE: &str = r##"rcore 1;
 package example.frozenDefaults version "1";
 metamodel "urn:frozen-defaults" prefix m {
@@ -24,10 +24,14 @@ metamodel "urn:frozen-defaults" prefix m {
   class Relation {
     ref general: Owner [1,1];
     ref specific: Owner [1,1];
+    attr label: String [0,1];
+    attr labels: String [0,*];
   }
   class Typing extends Relation {
     ref type: Owner [1,1] annotation "redefines" { reference "#//@eClassifiers.1/@eStructuralFeatures.0"; };
     ref typed: Owner [1,1] annotation "redefines" { reference "#//@eClassifiers.1/@eStructuralFeatures.1"; };
+    attr tag: String [0,1] annotation "redefines" { reference "#//@eClassifiers.1/@eStructuralFeatures.2"; };
+    attr tags: String [0,*] annotation "redefines" { reference "#//@eClassifiers.1/@eStructuralFeatures.3"; };
   }
 }
 behavior {
@@ -67,6 +71,64 @@ fn class_key(schema: &Schema, name: &str) -> Result<String, String> {
 }
 
 #[test]
+fn selected_attribute_defaults_are_visible_while_linking() -> Result<(), String> {
+    use intersect_model::core::frozen::{
+        DefaultItem, Defaults, FeatureId, FrozenError, LinkValue, LinkView, ObjId,
+    };
+
+    struct TagDefault(FeatureId);
+    impl Defaults for TagDefault {
+        fn features(&self) -> Vec<FeatureId> {
+            vec![self.0]
+        }
+        fn values(
+            &self,
+            _: &LinkView<'_>,
+            _: ObjId,
+            _: FeatureId,
+        ) -> Result<Vec<DefaultItem>, FrozenError> {
+            Ok(vec![DefaultItem::Value(serde_json::json!("implicit"))])
+        }
+    }
+
+    let (_, schema, mm) = setup()?;
+    let owner = mm.class(&class_key(&schema, "Owner")?).ok_or("owner")?;
+    let typing = mm.class(&class_key(&schema, "Typing")?).ok_or("typing")?;
+    let tag = mm.feature(typing, "tag").ok_or("tag")?;
+    let target = mm.feature(typing, "type").ok_or("type")?;
+    let mut builder = ModelBuilder::new(mm);
+    let general = builder.create("general", owner, "memory:r").map_err(err)?;
+    let missing = builder.create("missing", typing, "memory:r").map_err(err)?;
+    let explicit = builder
+        .create("explicit", typing, "memory:r")
+        .map_err(err)?;
+    builder.set_str(explicit, tag, "authored").map_err(err)?;
+    builder
+        .add_proxy(missing, target, "implicit")
+        .map_err(err)?;
+    builder
+        .add_proxy(explicit, target, "authored")
+        .map_err(err)?;
+    let defaults = TagDefault(tag);
+    assert!(
+        builder
+            .clone()
+            .complete_pre_link_defaults(&defaults, &[target])
+            .is_err()
+    );
+    let builder = builder
+        .complete_pre_link_defaults(&defaults, &[tag])
+        .map_err(err)?;
+    builder
+        .link(&|view: &LinkView<'_>, object, _, spelling: &str| {
+            assert_eq!(view.value(object, tag), Ok(Some(LinkValue::Str(spelling))));
+            Ok(Some(general))
+        })
+        .map_err(err)?;
+    Ok(())
+}
+
+#[test]
 fn redefines_annotations_name_the_schema_features() -> Result<(), String> {
     let (_, schema, mm) = setup()?;
     let class = |name| {
@@ -87,6 +149,40 @@ fn redefines_annotations_name_the_schema_features() -> Result<(), String> {
     );
     // Redefinition applies only where the redefining feature exists.
     assert_eq!(mm.redefined_by(relation, general), None);
+    Ok(())
+}
+
+#[test]
+fn frozen_store_attribute_writes_use_the_redefining_slots() -> Result<(), String> {
+    use intersect_model::core::{
+        frozen::FrozenStore,
+        storage::{self, ModelRead, ModelStore},
+    };
+    use serde_json::json;
+
+    let (_, schema, mm) = setup()?;
+    let typing = class_key(&schema, "Typing")?;
+    let mut store = FrozenStore::new(mm);
+    storage::atomic(&mut store, |store| {
+        store.create_element(&schema, "t", &typing, "memory:r", 0, 0)?;
+        store.set_value("t", "label", Some(json!("short")))?;
+        store.append_value("t", "labels", json!("first"))?;
+        store.append_value("t", "tags", json!("second"))
+    })?;
+    assert_eq!(store.value("t", "tag")?, Some(json!("short")));
+    assert_eq!(store.value("t", "tags")?, Some(json!(["first", "second"])));
+
+    let transaction = store.begin()?;
+    store.set_value("t", "label", None)?;
+    store.append_value("t", "labels", json!("third"))?;
+    assert_eq!(store.value("t", "tag")?, None);
+    assert_eq!(
+        store.value("t", "tags")?,
+        Some(json!(["first", "second", "third"]))
+    );
+    store.rollback(&transaction)?;
+    assert_eq!(store.value("t", "tag")?, Some(json!("short")));
+    assert_eq!(store.value("t", "tags")?, Some(json!(["first", "second"])));
     Ok(())
 }
 

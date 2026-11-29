@@ -32,6 +32,7 @@ pub(crate) use snapshot_initialization::ReadonlyDecodeProof;
 #[cfg(feature = "xmi")]
 pub(crate) use snapshot_initialization::VerifiedReadonlyInitialization;
 mod setting;
+pub(crate) use assignment::validate_computed_value;
 pub use assignment::{
     is_explicitly_set, is_set, is_set_with_derived, is_set_with_derived_and_conversions, unset,
     unset_with_conversions,
@@ -42,6 +43,7 @@ pub use setting::{ComputedEdit, ComputedSettings, SettingContext, SettingEdit, S
 mod feature_shape;
 use feature_shape::FeatureShape;
 mod construction_shapes;
+pub use construction_shapes::ResolvedReferenceOccurrences;
 mod structural_preparation;
 pub use structural_preparation::{DraftReferencePolicy, StructuralPreparation};
 mod structure_acceptance;
@@ -966,6 +968,24 @@ pub fn validate_with_conversions(
 ) -> Result<(), String> {
     validate_context(store, schema, Some(conversions), None)
 }
+/// Validate a linked construction. A repeated non-containment reference may
+/// retain an occurrence whose exact slot and target were recorded by the linker.
+/// Cardinality, target, reciprocal and all other structural checks still run.
+pub fn validate_with_resolved_occurrences(
+    store: &(impl ModelRead + ?Sized),
+    schema: &intersect_model::definitions::schema::SchemaRepresentation<
+        impl intersect_model::definitions::schema::RuntimeAlternative,
+    >,
+    conversions: Option<&ConversionRegistry<'_>>,
+    mut occurrences: &ResolvedReferenceOccurrences,
+) -> Result<(), String> {
+    if occurrences.is_empty() {
+        return validate_context(store, schema, conversions, None);
+    }
+    StructuralPreparation::new(true, false)
+        .run_with_shapes(store, schema, conversions, None, &mut occurrences)
+        .map(|_| ())
+}
 /// Validate with operation-scoped work/cancellation observation. Storage adapter
 /// calls and individual schema/codec operations remain synchronous atomic units.
 pub fn validate_with_conversions_observed(
@@ -1132,6 +1152,23 @@ enum WriteMode {
     Collection,
     Initialize,
 }
+
+/// Check an incoming attribute member before writing it. Structural validation
+/// separately checks collections already present in a constructed model.
+fn validate_written_attribute_member(
+    schema: &Schema,
+    field: &crate::definitions::schema::Feature,
+    value: &Value,
+) -> StorageResult<()> {
+    if !field.reference
+        && field.upper != 1
+        && value.is_null()
+        && !schema.allows_deferred_opaque_null_member(field, &InvocationContext::default())?
+    {
+        return Err("Null is absence, not a present attribute value".into());
+    }
+    Ok(())
+}
 /// Feature maps of `schema`, from `index` (a lookup over the same schema) when given.
 fn feature_map(
     schema: &Schema,
@@ -1172,6 +1209,11 @@ fn write_inner(
         store.inspect(id, &mut |object| {
             validate_assignment_state(schema, object, fields.fields())
         })?;
+    }
+    if matches!(mode, WriteMode::Replace) && !field.reference && field.upper != 1 {
+        for atom in values(&value, field.upper)? {
+            validate_written_attribute_member(schema, field, atom)?;
+        }
     }
     if !field.reference
         && (field.datatype.is_some() || !schema.feature_domains(&class, name).is_empty())

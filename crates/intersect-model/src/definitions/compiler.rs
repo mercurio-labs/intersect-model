@@ -9,7 +9,7 @@ use crate::definitions::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "materialization.rs"]
 mod materialization;
@@ -37,7 +37,10 @@ pub use resource_compiler::{
     compile_structure_bundle_with_conversions_observed, compile_structure_bundle_with_limits,
     compile_structure_bundle_with_limits_observed, inspect_declarations_with_limits,
 };
-pub(crate) use standard_datatypes::standard_datatype_source_observed;
+pub(crate) use standard_datatypes::{
+    CLASS_DESCRIPTOR_TARGET, class_descriptor_datatype, erased_class_descriptor,
+    is_pinned_standard_ecore, standard_datatype_source_observed,
+};
 pub use standard_datatypes::{
     standard_datatype, standard_datatype_by_id, standard_datatype_source,
     standard_datatype_source_id,
@@ -49,6 +52,7 @@ pub(crate) fn compile_structure_selection(
     conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
     declarations: Option<crate::definitions::declarations::DeclarationSelection<'_>>,
     capture_inputs: bool,
+    allow_deferred_opaque_attributes: bool,
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
     limits: crate::definitions::ecore::ParseLimits,
 ) -> Result<(Schema, Option<CompletedLoweredInputs>), ImportError> {
@@ -62,6 +66,11 @@ pub(crate) fn compile_structure_selection(
             limits,
             declarations,
             capture_inputs,
+            if allow_deferred_opaque_attributes {
+                UnconvertedDatatypes::DeferredAttributes
+            } else {
+                UnconvertedDatatypes::Strict
+            },
         )
     } else {
         materialization::materialize_structure_selection_with_limits(
@@ -70,6 +79,7 @@ pub(crate) fn compile_structure_selection(
             declarations,
             observation,
             limits,
+            allow_deferred_opaque_attributes,
         )
         .map(|schema| (schema, None))
     }
@@ -372,6 +382,12 @@ pub(crate) fn import_enum_bundle_with_limits(
     limits: crate::definitions::ecore::ParseLimits,
 ) -> Result<crate::definitions::enums::Enumeration, ImportError> {
     let resources = crate::definitions::resources::ResourceSet::new_with_limits(bundle, limits)?;
+    import_enum_resources(&resources, declaration)
+}
+pub(crate) fn import_enum_resources(
+    resources: &crate::definitions::resources::ResourceSet,
+    declaration: &crate::definitions::resources::DeclarationId,
+) -> Result<crate::definitions::enums::Enumeration, ImportError> {
     let span = crate::definitions::bundle::SourceSpan {
         source: declaration.source.clone(),
         start: 0,
@@ -399,6 +415,38 @@ pub(crate) fn import_datatype_bundle_with_limits(
     limits: crate::definitions::ecore::ParseLimits,
 ) -> Result<crate::definitions::datatypes::Datatype, ImportError> {
     let resources = crate::definitions::resources::ResourceSet::new_with_limits(bundle, limits)?;
+    import_datatype_resources(&resources, declaration, |xml| {
+        let resolver =
+            crate::definitions::generic_resolution::Resolver::new_with_limits(bundle, limits)?;
+        resolve_datatype_parameters(xml, &resolver)
+    })
+}
+fn resolve_datatype_parameters(
+    xml: &Xml,
+    resolver: &crate::definitions::generic_resolution::Resolver,
+) -> Result<Vec<crate::definitions::generics::TypeParameter>, ImportError> {
+    xml.children
+        .iter()
+        .filter(|child| child.name == "eTypeParameters")
+        .map(|child| Ok(resolver.resolve_parameter(&child.declaration)?.syntax))
+        .collect()
+}
+pub(crate) fn import_resolved_datatype(
+    resolver: &crate::definitions::generic_resolution::Resolver,
+    declaration: &crate::definitions::resources::DeclarationId,
+) -> Result<crate::definitions::datatypes::Datatype, ImportError> {
+    import_datatype_resources(resolver.resources(declaration), declaration, |xml| {
+        resolve_datatype_parameters(xml, resolver)
+    })
+}
+fn import_datatype_resources(
+    resources: &crate::definitions::resources::ResourceSet,
+    declaration: &crate::definitions::resources::DeclarationId,
+    parameters_for: impl FnOnce(
+        &Xml,
+    )
+        -> Result<Vec<crate::definitions::generics::TypeParameter>, ImportError>,
+) -> Result<crate::definitions::datatypes::Datatype, ImportError> {
     let span = crate::definitions::bundle::SourceSpan {
         source: declaration.source.clone(),
         start: 0,
@@ -415,13 +463,7 @@ pub(crate) fn import_datatype_bundle_with_limits(
         .iter()
         .any(|child| child.name == "eTypeParameters")
     {
-        let resolver =
-            crate::definitions::generic_resolution::Resolver::new_with_limits(bundle, limits)?;
-        for child in &xml.children {
-            if child.name == "eTypeParameters" {
-                parameters.push(resolver.resolve_parameter(&child.declaration)?.syntax);
-            }
-        }
+        parameters = parameters_for(&xml)?;
         xml.children.retain(|child| child.name != "eTypeParameters");
     }
     let mut datatype = lower_datatype(&xml)?;
@@ -643,6 +685,7 @@ fn lower_schema(
         datatypes,
         conversions,
         SchemaLoweringPolicy {
+            unconverted_datatypes: UnconvertedDatatypes::Strict,
             validate_projected_operations: true,
             move_feature_declarations: false,
             constructor_contracts: vec![],
@@ -677,7 +720,15 @@ impl LoweringField<'_> {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnconvertedDatatypes {
+    Strict,
+    Package,
+    DeferredAttributes,
+}
+
 struct SchemaLoweringPolicy {
+    unconverted_datatypes: UnconvertedDatatypes,
     validate_projected_operations: bool,
     move_feature_declarations: bool,
     constructor_contracts: Vec<crate::definitions::conversion::ConstructorContract>,
@@ -737,6 +788,7 @@ fn lower_schema_output_with_datatypes(
 // one field, or commits that class. Provider inventory and final reference-top
 // checks remain explicit synchronous boundaries, not bounded-work claims.
 struct SchemaOutputPreparation {
+    unconverted_datatypes: UnconvertedDatatypes,
     schema: Schema,
     move_feature_declarations: bool,
     attribute_domain_defaults:
@@ -759,6 +811,7 @@ impl SchemaOutputPreparation {
         observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
     ) -> Result<Self, ImportError> {
         let SchemaLoweringPolicy {
+            unconverted_datatypes,
             validate_projected_operations: _,
             move_feature_declarations,
             mut constructor_contracts,
@@ -769,10 +822,96 @@ impl SchemaOutputPreparation {
         // cloning the complete descendant graph; retained imported sources remain
         // separate. Later materialization diagnostics use the same opening span.
         standard_datatypes::route(root, &mut datatypes)?;
+        let mut operation_datatypes = BTreeSet::new();
+        let mut stored_datatypes = BTreeSet::new();
+        // Package materialization retains operation type identity without
+        // demanding a converter for values the parser will never read.
+        let can_defer = |datatype: &crate::definitions::datatypes::Datatype| {
+            can_retain_opaque_declaration(datatype, conversions, unconverted_datatypes)
+                || (unconverted_datatypes != UnconvertedDatatypes::Strict
+                    && (datatype.application().is_some() || datatype.codec().is_err())
+                    && !conversions.is_some_and(|registry| registry.contains_datatype(datatype)))
+        };
+        if datatypes.values().any(&can_defer) {
+            for class in &root.children {
+                observation.work(1, &root.opening.source)?;
+                if class.attrs.get("xsi:type").map(String::as_str) != Some("ecore:EClass") {
+                    continue;
+                }
+                for member in &class.children {
+                    observation.work(1, &class.opening.source)?;
+                    let deferred_type = |value: &'_ Xml| {
+                        value
+                            .attrs
+                            .get("eType")
+                            .and_then(|ty| ty.strip_prefix("#//"))
+                            .and_then(|key| datatypes.get_key_value(key))
+                            .filter(|(_, datatype)| can_defer(datatype))
+                            .map(|(key, _)| key)
+                    };
+                    if unconverted_datatypes != UnconvertedDatatypes::Strict
+                        && member.name == "eOperations"
+                    {
+                        if let Some(key) = deferred_type(member) {
+                            observation.reserve(32, &class.opening.source)?;
+                            operation_datatypes.insert(key.as_str());
+                        }
+                        for parameter in &member.children {
+                            observation.work(1, &member.opening.source)?;
+                            if parameter.name == "eParameters"
+                                && let Some(key) = deferred_type(parameter)
+                            {
+                                observation.reserve(32, &class.opening.source)?;
+                                operation_datatypes.insert(key.as_str());
+                            }
+                        }
+                    }
+                    if member.name == "eStructuralFeatures"
+                        && let Some(key) = member
+                            .attrs
+                            .get("eType")
+                            .and_then(|ty| ty.strip_prefix("#//"))
+                        && !stored_datatypes.contains(key)
+                        && datatypes.get(key).is_some_and(can_defer)
+                    {
+                        if unconverted_datatypes != UnconvertedDatatypes::Strict
+                            && can_default_unbound_attribute(
+                                member,
+                                &datatypes[key],
+                                conversions,
+                                unconverted_datatypes,
+                            )?
+                        {
+                            let has_present_default = if attribute_domain_defaults.is_empty() {
+                                false
+                            } else {
+                                observation
+                                    .serialized(&member.declaration, &member.opening.source)?;
+                                let owner = required_observed(class, "name", Some(observation))?;
+                                attribute_domain_defaults
+                                    .get(&(owner, member.declaration.clone()))
+                                    .is_some_and(|value| !value.is_null())
+                            };
+                            if !has_present_default {
+                                continue;
+                            }
+                        }
+                        observation.reserve(32, &class.opening.source)?;
+                        stored_datatypes.insert(key);
+                    }
+                }
+            }
+        }
         let mut conversion_contracts = Vec::new();
         let mut applied_conversion_contracts = Vec::new();
-        for datatype in datatypes.values() {
+        for (key, datatype) in &datatypes {
             observation.work(1, &root.opening.source)?;
+            if (can_retain_opaque_declaration(datatype, conversions, unconverted_datatypes)
+                || operation_datatypes.contains(key.as_str()))
+                && !stored_datatypes.contains(key.as_str())
+            {
+                continue;
+            }
             if let Some(application) = datatype.application() {
                 let registry = conversions.ok_or_else(|| {
                     root.unsupported("Explicit applied conversion registry required")
@@ -831,6 +970,8 @@ impl SchemaOutputPreparation {
             observation,
         )?;
         conversion_contracts.sort_by(|a, b| a.datatype.cmp(&b.datatype));
+        // Multiple runtime keys can name the same source declaration and contract.
+        conversion_contracts.dedup();
         let revision = if conversion_contracts.is_empty() {
             revision
         } else {
@@ -918,6 +1059,7 @@ impl SchemaOutputPreparation {
         };
         Ok(Self {
             schema,
+            unconverted_datatypes,
             move_feature_declarations,
             attribute_domain_defaults,
             node_index: 0,
@@ -977,6 +1119,7 @@ impl SchemaOutputPreparation {
                     class,
                     schema,
                     conversions,
+                    self.unconverted_datatypes,
                     self.move_feature_declarations,
                     &self.attribute_domain_defaults,
                     observation,
@@ -1012,9 +1155,19 @@ impl SchemaOutputPreparation {
             {
                 return Err(node.unsupported("Only EClass classifiers are supported"));
             }
+            // Classifier instance names are source metadata. Runtime identity
+            // and inheritance come from the metamodel declarations.
             attrs(
                 node,
-                &["xsi:type", "name", "abstract", "interface", "eSuperTypes"],
+                &[
+                    "xsi:type",
+                    "name",
+                    "abstract",
+                    "interface",
+                    "eSuperTypes",
+                    "instanceClassName",
+                    "instanceTypeName",
+                ],
             )?;
             let name = required_observed(node, "name", Some(observation))?;
             if schema.enumerations.contains_key(&name) || schema.datatypes.contains_key(&name) {
@@ -1042,6 +1195,7 @@ impl SchemaOutputPreparation {
                 interface_type: boolean(node, "interface", false)?,
                 parents,
                 features: BTreeMap::new(),
+                non_resolving_references: BTreeSet::new(),
                 feature_order: Vec::new(),
                 feature_declarations: BTreeMap::new(),
                 operations: Vec::new(),
@@ -1089,6 +1243,7 @@ fn lower_class_field(
     class: &mut Class,
     schema: &Schema,
     conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    unconverted_datatypes: UnconvertedDatatypes,
     move_feature_declarations: bool,
     attribute_domain_defaults: &BTreeMap<
         (String, crate::definitions::resources::DeclarationId),
@@ -1122,16 +1277,41 @@ fn lower_class_field(
             field.declaration.clone(),
         ))
     };
+    let mut domain_default = default_key
+        .as_ref()
+        .and_then(|key| attribute_domain_defaults.get(key));
+    if unconverted_datatypes != UnconvertedDatatypes::Strict
+        && domain_default.is_none()
+        && let Some(datatype) = field
+            .attrs
+            .get("eType")
+            .and_then(|ty| ty.strip_prefix("#//"))
+            .and_then(|key| schema.datatypes.get(key))
+        && can_default_unbound_attribute(field, datatype, conversions, unconverted_datatypes)?
+    {
+        domain_default = Some(&Value::Null);
+    }
     let feature = lower_feature(
         field,
         &schema.enumerations,
         &schema.datatypes,
         conversions,
-        default_key
-            .as_ref()
-            .and_then(|key| attribute_domain_defaults.get(key)),
+        domain_default,
         Some(observation),
     )?;
+    if !feature.containment
+        && field
+            .attrs
+            .get("resolveProxies")
+            .is_some_and(|value| value == "false")
+    {
+        observation.reserve(128, &field.opening.source)?;
+        class.non_resolving_references.insert(retained_string(
+            &feature.name,
+            &field.opening.source,
+            Some(observation),
+        )?);
+    }
     let order_name = retained_string(&feature.name, &field.opening.source, Some(observation))?;
     observation.reserve(32, &field.opening.source)?;
     class.feature_order.push(order_name);
@@ -1507,6 +1687,7 @@ fn lower_feature(
             "lowerBound",
             "upperBound",
             "containment",
+            "resolveProxies",
             "eOpposite",
             "ordered",
             "unique",
@@ -1529,6 +1710,16 @@ fn lower_feature(
             ));
         }
     };
+    if field.attrs.contains_key("resolveProxies") {
+        if !reference {
+            return Err(field.at(
+                "resolveProxies",
+                ErrorKind::InvalidDefinition,
+                "Proxy resolution is only defined for references",
+            ));
+        }
+        boolean(field, "resolveProxies", true)?;
+    }
     let name = required_observed(field, "name", observation)?;
     let type_spelling = required_ref(field, "eType")?;
     let target =
@@ -1734,7 +1925,7 @@ fn check_semantics_for_finish(
         if !output.derived
             || (!matches!(
                 rule.expression,
-                Expression::Stored { .. } | Expression::Source { .. }
+                Expression::Stored { .. } | Expression::Source { .. } | Expression::External { .. }
             ) && (output.reference || output.upper != 1))
         {
             return Err("Derivation requires a singular derived attribute".into());
@@ -1744,14 +1935,19 @@ fn check_semantics_for_finish(
                 super::rcore_getter::check_storage_feature(schema, output)?;
             }
             Expression::External { arguments, .. } => {
-                if output.lower != 1
-                    || output.datatype.is_some()
-                    || !matches!(output.target.as_str(), "ELong" | "EString" | "EBoolean")
-                {
-                    return Err(
-                        "External derivations require a required Int64, String or Bool output"
-                            .into(),
-                    );
+                let required_scalar = !output.reference
+                    && output.upper == 1
+                    && output.lower == 1
+                    && output.datatype.is_none()
+                    && matches!(output.target.as_str(), "ELong" | "EString" | "EBoolean");
+                if !required_scalar {
+                    if !matches!(
+                        arguments.as_slice(),
+                        [crate::definitions::schema::DerivedArgument::Receiver]
+                    ) {
+                        return Err("External derivations with stored arguments require a required scalar output".into());
+                    }
+                    super::rcore_getter::check_storage_feature(schema, output)?;
                 }
                 for argument in arguments {
                     if let crate::definitions::schema::DerivedArgument::Stored { feature } =
@@ -1928,16 +2124,109 @@ pub(crate) fn compile_semantics_source_for_finish(
     Ok(semantics)
 }
 
+// Explicit deferred preparation retains absent attributes of any multiplicity.
+// Ordinary package preparation only defers optional transient opaque slots.
+fn can_default_unbound_attribute(
+    field: &Xml,
+    datatype: &crate::definitions::datatypes::Datatype,
+    conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    mode: UnconvertedDatatypes,
+) -> Result<bool, ImportError> {
+    Ok(can_retain_opaque_declaration(datatype, conversions, mode)
+        && field.attrs.get("xsi:type").map(String::as_str) == Some("ecore:EAttribute")
+        && !field.attrs.contains_key("defaultValueLiteral")
+        && (mode == UnconvertedDatatypes::DeferredAttributes
+            || (boolean(field, "transient", false)? && feature_multiplicity(field)? == (0, 1))))
+}
+
+fn can_retain_opaque_declaration(
+    datatype: &crate::definitions::datatypes::Datatype,
+    conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    mode: UnconvertedDatatypes,
+) -> bool {
+    (!datatype.serializable() || mode == UnconvertedDatatypes::DeferredAttributes)
+        && datatype.application().is_none()
+        && matches!(
+            datatype.binding(),
+            crate::definitions::datatypes::Binding::Unsupported { .. }
+        )
+        && !conversions.is_some_and(|registry| registry.has_provider(datatype.declaration()))
+}
+
 fn require_datatype_binding(
     datatype: &crate::definitions::datatypes::Datatype,
     conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
 ) -> Result<(), String> {
+    if can_retain_opaque_declaration(datatype, conversions, UnconvertedDatatypes::Strict) {
+        return Ok(());
+    }
     match datatype.codec() {
         Ok(_) => Ok(()),
         Err(error) => match conversions {
             Some(registry) => registry.require_datatype(datatype),
             None => Err(error),
         },
+    }
+}
+
+#[cfg(test)]
+mod nonserializable_declaration_tests {
+    use super::*;
+    use crate::definitions::bundle::DefinitionBundle;
+
+    #[test]
+    fn nonserializable_declarations_preserve_value_use_checks() {
+        let compile = |serializable: bool, fields: &str| {
+            let modifiers = if serializable { "" } else { "nonserializable" };
+            let source = DefinitionSource::new(
+                "memory:opaque.rcore",
+                SourceKind::Rcore,
+                format!(
+                    r#"rcore 1; package opaque version "1";
+                    metamodel "urn:opaque" prefix o {{
+                        datatype Token instanceClass "example.Token" {modifiers} {{}}
+                        class Root {{ {fields} }}
+                    }}"#
+                ),
+            );
+            let id = source.id.clone();
+            let bundle = DefinitionBundle {
+                version: 1,
+                sources: vec![source],
+                namespaces: vec![],
+            };
+            compile_structure_bundle(&bundle, &id, "urn:opaque").map(|schema| (id, schema))
+        };
+        let (source, schema) = compile(false, "attr text: String [0,1];").unwrap();
+        let datatype = &schema.datatypes["Token"];
+        assert_eq!(datatype.declaration().source, source);
+        assert_eq!(datatype.instance_class_name(), Some("example.Token"));
+        assert!(!datatype.serializable());
+        assert!(datatype.codec().is_err());
+        assert!(schema.conversion_contracts.is_empty());
+        for field in [
+            "attr token: Token [0,1];",
+            "attr tokens: Token [0,*];",
+            "attr token: Token [0,1] transient;",
+        ] {
+            let error = compile(false, field).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unsupported);
+            assert!(
+                error
+                    .message
+                    .contains("Explicit conversion registry required"),
+                "{error}"
+            );
+        }
+        let operation_error =
+            compile(false, "op useToken(value: Token [0,1]) -> Token [0,1];").unwrap_err();
+        assert_eq!(operation_error.kind, ErrorKind::InvalidDefinition);
+        assert!(
+            operation_error
+                .message
+                .contains("an explicit provider is required")
+        );
+        assert_eq!(compile(true, "").unwrap_err().kind, ErrorKind::Unsupported);
     }
 }
 
@@ -2085,6 +2374,7 @@ pub(crate) mod xml_projection_controls {
             BTreeMap::new(),
             None,
             SchemaLoweringPolicy {
+                unconverted_datatypes: UnconvertedDatatypes::Strict,
                 validate_projected_operations: true,
                 move_feature_declarations: false,
                 constructor_contracts: vec![],
@@ -2139,7 +2429,7 @@ pub(crate) mod xml_projection_controls {
                 let context = InvocationContext::new(probe.clone());
                 let observation = ParserObservation::new(&context);
                 observation.finish(observation.preparation(&source, |context| {
-                    schema.resolve_native_operation_groups("C", context)
+                    schema.resolve_native_operation_groups("C", context, true)
                 }))
             },
         );
@@ -2171,7 +2461,7 @@ pub(crate) mod xml_projection_controls {
                 let context = InvocationContext::new(probe.clone());
                 let observation = ParserObservation::new(&context);
                 observation.finish(observation.preparation(&source, |context| {
-                    schema.resolve_native_operation_groups("C", context)
+                    schema.resolve_native_operation_groups("C", context, true)
                 }))
             },
         );
@@ -2190,6 +2480,7 @@ pub(crate) mod xml_projection_controls {
         let document = Document::parse(source).unwrap();
         let root = Xml::from_node(&document.root, &document.source.text).unwrap();
         let policy = || SchemaLoweringPolicy {
+            unconverted_datatypes: UnconvertedDatatypes::Strict,
             validate_projected_operations: true,
             move_feature_declarations: false,
             constructor_contracts: vec![],
@@ -5483,6 +5774,88 @@ pub(crate) mod xml_projection_controls {
                 ObservedImportError::Import(expected),
             );
         }
+    }
+
+    #[test]
+    fn runtime_datatype_aliases_share_one_operation_conversion_contract() {
+        use crate::definitions::{
+            bundle::DefinitionBundle, conversion::ConversionContract, operations::ParameterType,
+        };
+
+        let datatype = standard_datatype("EJavaObject").unwrap();
+        let contract = ConversionContract {
+            declarations: vec![],
+            members: vec![],
+            datatype: datatype.declaration().clone(),
+            provider: ProviderId {
+                name: "ecore.java-object-scalar".into(),
+                version: "1".into(),
+            },
+            serializable: datatype.serializable(),
+        };
+        let bundle = DefinitionBundle {
+            version: 1,
+            sources: vec![standard_datatype_source()],
+            namespaces: vec![],
+        };
+        let registry = crate::conversion::build_catalog_policies(
+            &bundle,
+            std::slice::from_ref(&contract),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let text = r##"<ecore:EPackage xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" name="p" nsURI="urn:aliases">
+            <eClassifiers xsi:type="ecore:EClass" name="Owner">
+                <eOperations name="same" eType="#//second">
+                    <eParameters name="value" eType="#//first"/>
+                </eOperations>
+            </eClassifiers>
+        </ecore:EPackage>"##;
+        let document = Document::parse(DefinitionSource::new(
+            "memory:/operation-aliases.ecore",
+            SourceKind::Ecore,
+            text,
+        ))
+        .unwrap();
+        let mut root = Xml::from_node(&document.root, text).unwrap();
+        let schema = lower_schema_with_datatypes(
+            &mut root,
+            "operation-aliases".into(),
+            BTreeMap::new(),
+            BTreeMap::from([
+                ("first".into(), datatype.clone()),
+                ("second".into(), datatype),
+            ]),
+            Some(&registry),
+            SchemaLoweringPolicy {
+                unconverted_datatypes: UnconvertedDatatypes::Strict,
+                validate_projected_operations: true,
+                move_feature_declarations: false,
+                constructor_contracts: vec![],
+                reference_top: None,
+                attribute_domain_defaults: BTreeMap::new(),
+            },
+            &ParserObservation::new(&InvocationContext::default()),
+        )
+        .unwrap();
+
+        assert_eq!(schema.conversion_contracts, std::slice::from_ref(&contract));
+        let operation = &schema.classes["Owner"].operations[0];
+        let expected = ParameterType::Classifier {
+            declaration: contract.datatype,
+        };
+        assert_eq!(
+            schema.operation_signature(operation).unwrap().parameters,
+            vec![expected.clone()]
+        );
+        assert_eq!(
+            schema
+                .operation_parameter_type(operation.result.target.as_ref().unwrap())
+                .unwrap(),
+            expected
+        );
     }
 
     #[test]

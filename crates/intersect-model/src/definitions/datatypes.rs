@@ -323,8 +323,20 @@ impl Datatype {
         }
     }
     pub fn parse(&self, text: &str) -> Result<DatatypeValue, String> {
+        self.parse_with_registry(text, None)
+    }
+    /// Decode a scalar-backed nominal datatype with the caller's conversion policy.
+    pub fn parse_with_registry(
+        &self,
+        text: &str,
+        conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    ) -> Result<DatatypeValue, String> {
         self.require_serializable()?;
-        self.bind_value(self.codec()?.parse(text)?)
+        self.bind_value(crate::definitions::conversion::parse_builtin(
+            self.codec()?,
+            text,
+            conversions,
+        )?)
     }
     pub fn format(&self, value: &DatatypeValue) -> Result<String, String> {
         self.require_serializable()?;
