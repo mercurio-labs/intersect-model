@@ -9,10 +9,10 @@ pub(super) trait ConstructionShapes {
     fn repeated_reference(&self, _: &str, _: &str, _: usize, _: &str) -> bool {
         false
     }
-    fn has_containment_views(&self) -> bool {
+    fn has_reference_views(&self) -> bool {
         false
     }
-    fn containment_view(&self, _: &str, _: &str, _: usize, _: &str) -> Option<&str> {
+    fn reference_view(&self, _: &str, _: &str, _: usize, _: &str) -> Option<&str> {
         None
     }
     fn absent(
@@ -24,12 +24,17 @@ pub(super) trait ConstructionShapes {
     ) -> StorageResult<bool>;
 }
 
-/// Exact positions and targets retained by the source linker during one load.
+/// Exact positions and targets retained by the parser or linker during one load.
 /// The evidence applies only to validation of that completed construction.
 #[derive(Default)]
 pub struct ResolvedReferenceOccurrences {
     slots: BTreeMap<String, BTreeMap<String, BTreeMap<usize, String>>>,
-    containment_views: BTreeMap<(String, String, usize), (String, String)>,
+    reference_views: BTreeMap<String, BTreeMap<String, BTreeMap<usize, ReferenceViewRecord>>>,
+}
+
+struct ReferenceViewRecord {
+    target: String,
+    raw: String,
 }
 
 impl ResolvedReferenceOccurrences {
@@ -43,12 +48,12 @@ impl ResolvedReferenceOccurrences {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty() && self.containment_views.is_empty()
+        self.slots.is_empty() && self.reference_views.is_empty()
     }
 
-    /// Record the class projection used for one source-authored containment write.
+    /// Record the class projection used for one source-authored reference write.
     /// Validation independently checks that both views share a declaration.
-    pub fn record_containment_view(
+    pub fn record_reference_view(
         &mut self,
         owner: String,
         feature: String,
@@ -56,8 +61,12 @@ impl ResolvedReferenceOccurrences {
         target: String,
         raw: String,
     ) {
-        self.containment_views
-            .insert((owner, feature, index), (target, raw));
+        self.reference_views
+            .entry(owner)
+            .or_default()
+            .entry(feature)
+            .or_default()
+            .insert(index, ReferenceViewRecord { target, raw });
     }
 
     pub(crate) fn matches(&self, owner: &str, feature: &str, index: usize, target: &str) -> bool {
@@ -76,20 +85,16 @@ impl ConstructionShapes for &ResolvedReferenceOccurrences {
         self.matches(owner, feature, index, target)
     }
 
-    fn has_containment_views(&self) -> bool {
-        !self.containment_views.is_empty()
+    fn has_reference_views(&self) -> bool {
+        !self.reference_views.is_empty()
     }
-    fn containment_view(
-        &self,
-        owner: &str,
-        name: &str,
-        index: usize,
-        target: &str,
-    ) -> Option<&str> {
-        self.containment_views
-            .get(&(owner.into(), name.into(), index))
-            .filter(|(recorded, _)| recorded == target)
-            .map(|(_, raw)| raw.as_str())
+    fn reference_view(&self, owner: &str, name: &str, index: usize, target: &str) -> Option<&str> {
+        self.reference_views
+            .get(owner)
+            .and_then(|fields| fields.get(name))
+            .and_then(|positions| positions.get(&index))
+            .filter(|record| record.target == target)
+            .map(|record| record.raw.as_str())
     }
 
     fn absent(

@@ -483,6 +483,31 @@ impl<A: RuntimeAlternative> PreparedRuntimeFeatures<'_, A> {
     }
 }
 impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> {
+    pub(crate) fn checked_reference_class_view(
+        &self,
+        reference: &Feature,
+        raw: &str,
+    ) -> Result<Feature, String> {
+        use crate::definitions::generic_types::Type;
+        let exact = self
+            .instantiations
+            .get(&reference.target)
+            .map(|ty| ty.expression());
+        let alternate = self.instantiations.get(raw).map(|ty| ty.expression());
+        if !reference.reference
+            || !self.classes.contains_key(raw)
+            || !matches!((exact, alternate),
+                (Some(Type::Classifier { declaration, arguments, raw: false }),
+                 Some(Type::Classifier { declaration: erased, raw: true, .. }))
+                if declaration == erased && !arguments.is_empty())
+        {
+            return Err("Reference class view does not match the declared reference".into());
+        }
+        let mut field = reference.clone();
+        field.target = raw.into();
+        Ok(field)
+    }
+
     /// Resolve canonical members once while borrowing the same immutable schema.
     pub fn prepare_runtime_features(
         &self,
@@ -1930,6 +1955,34 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
         while !pending.advance(self)? {}
         pending.finish()
     }
+    /// Qualify a reference under an explicitly selected raw view of its declaration.
+    /// The ordinary reference checker continues to use the declared application.
+    pub fn reference_conforms_with_class_view(
+        &self,
+        receiver: &str,
+        name: &str,
+        actual: &str,
+        raw: &str,
+    ) -> Result<bool, String> {
+        let member = self.effective_feature(receiver, name)?;
+        let MemberIdentity::Source { declaration } = member.identity else {
+            return Err("Reference class view requires a source declaration".into());
+        };
+        self.validate_member_declaration(member.owner, &declaration)?;
+        let field = self.checked_reference_class_view(member.feature, raw)?;
+        let mut pending = ReferenceConformancePreparation::from_selected_source_observed(
+            receiver,
+            name,
+            actual,
+            member.owner,
+            &field,
+            &crate::definitions::conversion::InvocationContext::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        while !pending.advance(self)? {}
+        pending.finish()
+    }
+
     pub fn conforms(&self, actual: &str, expected: &str) -> bool {
         self.conforms_observed(
             actual,
