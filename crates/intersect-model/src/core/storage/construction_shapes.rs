@@ -9,6 +9,12 @@ pub(super) trait ConstructionShapes {
     fn repeated_reference(&self, _: &str, _: &str, _: usize, _: &str) -> bool {
         false
     }
+    fn has_containment_views(&self) -> bool {
+        false
+    }
+    fn containment_view(&self, _: &str, _: &str, _: usize, _: &str) -> Option<&str> {
+        None
+    }
     fn absent(
         &mut self,
         element: ObjectView<'_>,
@@ -23,6 +29,7 @@ pub(super) trait ConstructionShapes {
 #[derive(Default)]
 pub struct ResolvedReferenceOccurrences {
     slots: BTreeMap<String, BTreeMap<String, BTreeMap<usize, String>>>,
+    containment_views: BTreeMap<(String, String, usize), (String, String)>,
 }
 
 impl ResolvedReferenceOccurrences {
@@ -36,7 +43,21 @@ impl ResolvedReferenceOccurrences {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.slots.is_empty() && self.containment_views.is_empty()
+    }
+
+    /// Record the class projection used for one source-authored containment write.
+    /// Validation independently checks that both views share a declaration.
+    pub fn record_containment_view(
+        &mut self,
+        owner: String,
+        feature: String,
+        index: usize,
+        target: String,
+        raw: String,
+    ) {
+        self.containment_views
+            .insert((owner, feature, index), (target, raw));
     }
 
     pub(crate) fn matches(&self, owner: &str, feature: &str, index: usize, target: &str) -> bool {
@@ -53,6 +74,22 @@ impl ConstructionShapes for &ResolvedReferenceOccurrences {
     const REPEATED_REFERENCES: bool = true;
     fn repeated_reference(&self, owner: &str, feature: &str, index: usize, target: &str) -> bool {
         self.matches(owner, feature, index, target)
+    }
+
+    fn has_containment_views(&self) -> bool {
+        !self.containment_views.is_empty()
+    }
+    fn containment_view(
+        &self,
+        owner: &str,
+        name: &str,
+        index: usize,
+        target: &str,
+    ) -> Option<&str> {
+        self.containment_views
+            .get(&(owner.into(), name.into(), index))
+            .filter(|(recorded, _)| recorded == target)
+            .map(|(_, raw)| raw.as_str())
     }
 
     fn absent(

@@ -130,6 +130,20 @@ impl FrozenLoweredSchema {
         Ok(self.holder.into_owner())
     }
 }
+/// Both specialized owners expose a projection of one authored member.
+fn same_opposite_declaration(schema: &Schema, left: &str, right: &str, name: &str) -> bool {
+    use crate::definitions::generic_types::Type;
+    let application = |key: &str| match schema.instantiations.get(key)?.expression() {
+        Type::Classifier { declaration, .. } => Some(declaration),
+        _ => None,
+    };
+    let member = |key: &str| schema.classes.get(key)?.feature_declarations.get(name);
+    application(left)
+        .zip(application(right))
+        .is_some_and(|(a, b)| a == b)
+        && member(left).zip(member(right)).is_some_and(|(a, b)| a == b)
+}
+
 impl<'schema> LoweredSchemaValidation<'schema> {
     pub(super) fn new_with_completed_inputs(
         root: &Xml,
@@ -599,14 +613,26 @@ impl<'schema> LoweredSchemaValidation<'schema> {
                     .map_err(|message| node.error(message))?
                     .owner(self.field)
                     .ok_or_else(|| node.error("Missing effective feature owner"))?;
-                if !other.reference
-                    || other.opposite.as_deref()
-                        != Some(
-                            observation
-                                .formatted(&format_args!("{declaration}/{}", feature.name), source)?
-                                .as_str(),
-                        )
-                {
+                let expected = observation
+                    .formatted(&format_args!("{declaration}/{}", feature.name), source)?;
+                let reciprocal = other.opposite.as_deref();
+                let same_member = if reciprocal == Some(expected.as_str()) {
+                    true
+                } else {
+                    observation.work(1, source)?;
+                    reciprocal
+                        .and_then(|value| value.split_once('/'))
+                        .is_some_and(|(back_owner, back_name)| {
+                            back_name == feature.name
+                                && same_opposite_declaration(
+                                    schema,
+                                    declaration,
+                                    back_owner,
+                                    back_name,
+                                )
+                        })
+                };
+                if !other.reference || !same_member {
                     return Err(node.error(self.inconsistent()));
                 }
                 self.conformance = Some(observation.preparation(source, |context| {
@@ -633,13 +659,13 @@ impl<'schema> LoweredSchemaValidation<'schema> {
                     .as_ref()
                     .and_then(|fields| fields.get(other))
                     .ok_or_else(|| node.error("Unknown opposite"))?;
-                let declaration = self
-                    .fields()
-                    .map_err(|message| node.error(message))?
-                    .owner(self.field)
-                    .ok_or_else(|| node.error("Missing effective feature owner"))?;
+                let (back_owner, _) = other
+                    .opposite
+                    .as_deref()
+                    .and_then(|value| value.split_once('/'))
+                    .ok_or_else(|| node.error("Missing reciprocal declaration"))?;
                 self.conformance = Some(observation.preparation(source, |context| {
-                    ConformancePreparation::new_observed(declaration, &other.target, context)
+                    ConformancePreparation::new_observed(back_owner, &other.target, context)
                 })?);
                 self.stage = Stage::OwnerConformance;
             }

@@ -3061,10 +3061,11 @@ impl<'source, A: crate::definitions::schema::RuntimeAlternative>
                     self.validated = true;
                 }
             } else {
-                let schema = self
+                let mut schema = self
                     .lowered
                     .take()
                     .ok_or_else(|| self.root.error("Missing lowered schema"))?;
+                schema.instantiations = std::mem::take(&mut self.instantiations);
                 self.validation = Some(Box::new(FrozenLoweredSchema::begin(
                     schema,
                     &self.root,
@@ -3094,7 +3095,7 @@ fn finish_prepared_classed_publication<
         root,
         inventory,
         selections,
-        instantiations,
+        instantiations: _,
         raw_reference_bounds,
         runtime_warnings,
         operation_templates,
@@ -3151,7 +3152,6 @@ fn finish_prepared_classed_publication<
         .map_err(|e| root.error(e.message))?;
     }
     schema.declarations = std::mem::take(&mut state.declarations);
-    schema.instantiations = instantiations;
     schema.raw_reference_bounds = raw_reference_bounds;
     schema.runtime_feature_domains = runtime_feature_domains;
     schema.runtime_warnings = runtime_warnings;

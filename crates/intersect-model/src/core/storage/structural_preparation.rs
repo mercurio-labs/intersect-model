@@ -525,19 +525,21 @@ impl StructuralPreparation {
             && self.references == DraftReferencePolicy::Resolved
             && matches!(self.stage, Stage::Start)
             && self.features.is_empty()
+            && !shapes.has_containment_views()
             && store.may_accept_structure()
             && Self::accepted(store, schema)
         {
             return Ok(self.owners);
         }
         let mut completed = CompletedReferences::default();
+        let reuse_references = self.synchronous && !shapes.has_containment_views();
         while !self.advance_cached(
             store,
             schema,
             conversions,
             scoped,
             shapes,
-            self.synchronous.then_some(&mut completed),
+            reuse_references.then_some(&mut completed),
         )? {}
         self.finish()
     }
@@ -1532,14 +1534,35 @@ impl StructuralPreparation {
                             preparation = Some(reused);
                             return Ok(());
                         }
-                        let source = if self.synchronous {
+                        let raw_view = field.containment.then(|| {
+                            shapes.containment_view(element.id(), name, self.atom, id)
+                        }).flatten();
+                        let source = if self.synchronous || raw_view.is_some() {
                             prepared_fields.selected_reference(element.class(), name, field, schema, observation)?
                         } else {
                             None
                         };
+                        let mut projected = None;
+                        if let Some(raw) = raw_view {
+                            use intersect_model::definitions::generic_types::Type;
+                            let source = source.as_ref().ok_or("Missing containment source declaration")?;
+                            let original = schema.instantiations.get(&source.declared.target).map(|ty| ty.expression());
+                            let alternate = schema.instantiations.get(raw).map(|ty| ty.expression());
+                            match (original, alternate) {
+                                (
+                                    Some(Type::Classifier { declaration, arguments, raw: false }),
+                                    Some(Type::Classifier { declaration: erased, raw: true, .. }),
+                                ) if declaration == erased && !arguments.is_empty() && schema.classes.contains_key(raw) => {
+                                    let mut field = source.declared.clone();
+                                    field.target = raw.into();
+                                    projected = Some(field);
+                                }
+                                _ => return Err("Containment class view does not match the declared reference".into()),
+                            }
+                        }
                         preparation = Some(match source {
                             Some(source) => intersect_model::definitions::schema::ReferenceConformancePreparation::from_selected_source_observed(
-                                element.class(), name, target_class, source.owner, source.declared, observation,
+                                element.class(), name, target_class, source.owner, projected.as_ref().unwrap_or(source.declared), observation,
                             ),
                             None => intersect_model::definitions::schema::ReferenceConformancePreparation::new_observed(
                                 element.class(), name, target_class, observation,
