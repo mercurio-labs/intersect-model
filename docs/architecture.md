@@ -89,6 +89,12 @@ is matched to a crossing the signal's component declares; its level must be a
 parameter with a value, since it is fixed before the run. `record … every` may
 set the clock in place of an `every` block.
 
+`intersect_run::binding_host` is what every binding host does once it has
+resolved the participants: state the units a catalog gives, resolve the binding
+into a plan, give each bridged component its levels, and run. It also holds the
+catalog format that names FMUs and the crossings they report. A host supplies
+the components, the units and the transport to anything bridged.
+
 `intersect-build-support` runs on the build host to calculate compiler identities.
 
 The [model guide](model-guide.md) explains facade selection and atomicity. The
