@@ -62,10 +62,20 @@ component finds the moment itself and returns from its step there. The
 coordinator steps it before the others, advances them to the same tick, reacts
 to the event (by delivering an event to another component or by noting the
 moment in the trace) and resumes toward the same communication point. Sampled
-rules are still read only at communication points. Two components stopping
-short at different ticks would need one rolled back, and that is refused. A
+rules are still read only at communication points. When two components stop
+short at different ticks, the ones that went past the earlier stop are returned
+to where they were and stepped to it instead. For that each must declare
+`SaveState`: `save_state` remembers a component as it is and `restore_state`
+returns it there, time included. A state machine does, and so does an FMU that
+can hand over its state. One that cannot is refused when it would be needed. A
 plan lists the level each such parameter must hold; the host supplies it when
 it builds the component and the coordinator checks it after initialization.
+
+A trace carries its plan as it ran: the clock, every rule and level, and the
+digest of each component. A state machine and a set of constants are named by
+the content of their engine input, an FMU by its file. `Coordinator::new`
+accepts that plan again and refuses a component whose digest differs, so a run
+can be repeated from its trace and the components it names.
 
 `intersect_run::bridge` is a component that lives outside the process. It forwards
 each contract call as one JSON request over a `Transport`. `ProcessTransport`
