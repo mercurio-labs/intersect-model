@@ -54,14 +54,29 @@ the language supplies a signal table for its observations.
 connections, threshold rules that send events, and outputs selected by a state)
 and a set of components. At each communication point it reads, decides, delivers,
 propagates, records and advances, and it returns a version 2 trace. A plan is
-checked against the components' descriptors before anything runs. Early return
-from a step and events emitted by components are refused in this version.
+checked against the components' descriptors before anything runs.
+
+A component may declare that an event it emits reports a crossing: a signal
+coming to be at or below the level held by one of its parameters. Such a
+component finds the moment itself and returns from its step there. The
+coordinator steps it before the others, advances them to the same tick, reacts
+to the event (by delivering an event to another component or by noting the
+moment in the trace) and resumes toward the same communication point. Sampled
+rules are still read only at communication points. Two components stopping
+short at different ticks would need one rolled back, and that is refused. A
+plan lists the level each such parameter must hold; the host supplies it when
+it builds the component and the coordinator checks it after initialization.
 
 `intersect_run::bridge` is a component that lives outside the process. It forwards
 each contract call as one JSON request over a `Transport`. `ProcessTransport`
 talks to a child process over its standard streams, one JSON line each way, and
 is not built for WebAssembly. `crates/intersect-run/bridges/fmpy_bridge.py` is
-such a process: it runs one FMI 2.0 Co-Simulation FMU through FMPy.
+such a process: it runs one FMI 2.0 or 3.0 Co-Simulation FMU through FMPy. Given
+the signal, level parameter and Boolean output of a crossing, it runs an FMI 3.0
+FMU with event mode and early return and reports the output as an emitted event.
+
+`intersect_run::constants` is a component that only holds fixed values, such as
+the limits a requirement states, as `intersect.constants@1`.
 
 `intersect_run::compose` is the binding language. A binding names participants by
 an opaque kind and target, sets one clock, and states threshold rules, outputs
@@ -69,8 +84,10 @@ selected by a state, connections and what to record. Parsing needs only the
 text. `Binding::plan` resolves it against the participants' descriptors and a
 table of units into a coordinator plan; each rule's identifier is its source
 lines. The module knows no unit of its own. The host resolves participants to
-components. Rules that act at a crossing are refused until early return is
-coordinated.
+components. A rule that acts at a crossing stands outside the clock block and
+is matched to a crossing the signal's component declares; its level must be a
+parameter with a value, since it is fixed before the run. `record … every` may
+set the clock in place of an `every` block.
 
 `intersect-build-support` runs on the build host to calculate compiler identities.
 
