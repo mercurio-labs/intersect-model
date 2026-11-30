@@ -48,8 +48,14 @@ in an open `Registry` keyed by `owner.name@version` identifiers. The state-machi
 engine is the first one available this way, as `intersect.state-machine@1`.
 `intersect_run::signal_trace` is the version 2 trace: a declared signal table and
 entries that carry only the values that changed. It reads a version 1 trace when
-the language supplies a signal table for its observations. Coordinating several
-components is not implemented yet.
+the language supplies a signal table for its observations.
+
+`intersect_run::coordinator` is the one master. It takes a plan (a clock,
+connections, threshold rules that send events, and outputs selected by a state)
+and a set of components. At each communication point it reads, decides, delivers,
+propagates, records and advances, and it returns a version 2 trace. A plan is
+checked against the components' descriptors before anything runs. Early return
+from a step and events emitted by components are refused in this version.
 
 `intersect-build-support` runs on the build host to calculate compiler identities.
 
