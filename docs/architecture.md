@@ -38,6 +38,19 @@ separate deterministic execution kernel. Execution hosts use
 `intersect-run-catalog` for versioned engine IDs and behavior capabilities.
 Each host registers the engines and request inputs it accepts and validates
 its own language-specific bindings.
+
+`intersect_run::component` is the language-neutral execution contract. A
+component declares its variables and events in a descriptor and is advanced by
+an external coordinator through `initialize`, `set`, `get`, `deliver`, `step`
+and `terminate`. Variables may carry a unit as data and the language's key for
+the model element they realise; Run interprets neither. A host installs engines
+in an open `Registry` keyed by `owner.name@version` identifiers. The state-machine
+engine is the first one available this way, as `intersect.state-machine@1`.
+`intersect_run::signal_trace` is the version 2 trace: a declared signal table and
+entries that carry only the values that changed. It reads a version 1 trace when
+the language supplies a signal table for its observations. Coordinating several
+components is not implemented yet.
+
 `intersect-build-support` runs on the build host to calculate compiler identities.
 
 The [model guide](model-guide.md) explains facade selection and atomicity. The
