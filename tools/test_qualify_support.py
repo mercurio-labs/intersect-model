@@ -19,7 +19,7 @@ class QualificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'repository-checks.json').write_text(json.dumps({
-                'scoped_packages': {'model': ['intersect-model'], 'host': ['intersect-run']},
+                'scoped_packages': {'model': ['intersect-model'], 'host': ['intersect-project-host']},
                 'feature_controls': [], 'examples': [],
             }), encoding='utf-8')
             plan = qualify.make_plan(root, 'all', None, 'offline', root/'native', root/'wasm', scope='host')

@@ -5,8 +5,6 @@
       "intersect-model"
     ],
     "host": [
-      "intersect-run",
-      "intersect-run-catalog",
       "intersect-project-host"
     ]
   },

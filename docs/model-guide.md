@@ -117,7 +117,7 @@ versions, source identities, conversion contracts and declared dependencies.
 | `intersect-model` with `codegen`, `intersect-codegen` | Binding generation and build integration |
 | `intersect-model` with `rhai` | Checked script providers under supported source-authorized contracts |
 | `intersect-project-host` | Host acquisition and package-manifest contracts; hosts implement acquisition |
-| `intersect-run` | Deterministic discrete-event kernel; a library, not the language CLI |
+| `intersect-run`, in its own repository | Execution kernel, coordinator and trace: [Intersect Run](https://github.com/mercurio-labs/intersect-run) |
 
 For a runnable construction and behavior example:
 

@@ -164,9 +164,9 @@ those languages' semantics and standard libraries. Model does not depend on eith
 
 Within this repository, `intersect-model` is the main runtime,
 `intersect-build-support` computes compiler identities, `intersect-codegen`
-supports binding generation, `intersect-project-host` defines host acquisition
-contracts, and `intersect-run` is a deterministic discrete-event kernel.
-`intersect-run` is a library, not a model-loading command-line application.
+supports binding generation, and `intersect-project-host` defines host
+acquisition contracts. Execution, the kernel that was `intersect-run` here,
+lives in [Intersect Run](https://github.com/mercurio-labs/intersect-run).
 
 ## API reference and release status
 
