@@ -271,6 +271,7 @@ dependencies = [
  "intersect-run-catalog",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
