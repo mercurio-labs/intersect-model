@@ -79,7 +79,7 @@ FMU with event mode and early return and reports the output as an emitted event.
 the limits a requirement states, as `intersect.constants@1`.
 
 `intersect_run::compose` is the binding language. A binding names participants by
-an opaque kind and target, sets one clock, and states threshold rules, outputs
+an opaque kind and target, optionally with the model element each stands for, sets one clock, and states threshold rules, outputs
 selected by a state, connections and what to record. Parsing needs only the
 text. `Binding::plan` resolves it against the participants' descriptors and a
 table of units into a coordinator plan; each rule's identifier is its source
