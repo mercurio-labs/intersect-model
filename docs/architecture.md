@@ -57,6 +57,12 @@ propagates, records and advances, and it returns a version 2 trace. A plan is
 checked against the components' descriptors before anything runs. Early return
 from a step and events emitted by components are refused in this version.
 
+`intersect_run::bridge` is a component that lives outside the process. It forwards
+each contract call as one JSON request over a `Transport`. `ProcessTransport`
+talks to a child process over its standard streams, one JSON line each way, and
+is not built for WebAssembly. `crates/intersect-run/bridges/fmpy_bridge.py` is
+such a process: it runs one FMI 2.0 Co-Simulation FMU through FMPy.
+
 `intersect-build-support` runs on the build host to calculate compiler identities.
 
 The [model guide](model-guide.md) explains facade selection and atomicity. The
