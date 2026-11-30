@@ -89,7 +89,7 @@ SCOPED_PACKAGES = {
     "model": ["intersect-model"],
     "text": ["intersect-text"],
     "host": ["intersect-library", "intersect-web", "intersect-text-acceptance",
-             "intersect-run", "intersect-project-host",
+             "intersect-project-host",
              "intersect-resource-lifecycle-tests", "intersect-model-text-tests"],
 }
 

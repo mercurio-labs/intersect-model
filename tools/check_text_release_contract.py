@@ -10,7 +10,7 @@ import tomllib
 
 MODEL_PACKAGES = {
     'intersect-model', 'intersect-build-support', 'intersect-codegen',
-    'intersect-project-host', 'intersect-run', 'intersect-model-test-support',
+    'intersect-project-host', 'intersect-model-test-support',
     'intersect-rust-bindings-tests', 'intersect-semantic-bindings-tests',
     'intersect-model-example-support',
 }

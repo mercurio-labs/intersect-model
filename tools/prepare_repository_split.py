@@ -107,7 +107,7 @@ def prepare(clone, owner, allocation, model_revision):
             ['resource-lifecycle', 'test_resource_lifecycle_wasm.mjs', 'intersect_resource_lifecycle_tests.wasm'],
             ['resource-interchange', 'test_resource_interchange_wasm.mjs', 'intersect_web.wasm'],
         ]),
-        'scoped_packages': ({'model': ['intersect-model'], 'host': ['intersect-run', 'intersect-project-host']}
+        'scoped_packages': ({'model': ['intersect-model'], 'host': ['intersect-project-host']}
                             if owner == 'model' else
                             {'text': ['intersect-text'], 'host': ['intersect-library', 'intersect-web', 'intersect-text-acceptance', 'intersect-resource-lifecycle-tests', 'intersect-model-text-tests']}),
         'feature_controls': ([{'package': 'intersect-semantic-bindings-tests', 'features': 'rhai'}] if owner == 'model' else []),

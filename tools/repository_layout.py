@@ -12,7 +12,7 @@ from stage_text_packages import embedded_references, literal, fixture_owner, io_
 
 MODEL_PACKAGES = (
     'crates/intersect-build-support', 'crates/intersect-model',
-    'crates/intersect-codegen', 'crates/intersect-run', 'crates/intersect-project-host',
+    'crates/intersect-codegen', 'crates/intersect-project-host',
     'tests/model-acceptance', 'tests/support', 'tests/rust-bindings',
     'tests/semantic-bindings', 'tests/model-only',
 )
