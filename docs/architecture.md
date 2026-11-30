@@ -63,6 +63,15 @@ talks to a child process over its standard streams, one JSON line each way, and
 is not built for WebAssembly. `crates/intersect-run/bridges/fmpy_bridge.py` is
 such a process: it runs one FMI 2.0 Co-Simulation FMU through FMPy.
 
+`intersect_run::compose` is the binding language. A binding names participants by
+an opaque kind and target, sets one clock, and states threshold rules, outputs
+selected by a state, connections and what to record. Parsing needs only the
+text. `Binding::plan` resolves it against the participants' descriptors and a
+table of units into a coordinator plan; each rule's identifier is its source
+lines. The module knows no unit of its own. The host resolves participants to
+components. Rules that act at a crossing are refused until early return is
+coordinated.
+
 `intersect-build-support` runs on the build host to calculate compiler identities.
 
 The [model guide](model-guide.md) explains facade selection and atomicity. The
