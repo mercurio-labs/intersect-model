@@ -213,8 +213,9 @@ impl BundleMigrationReport {
 }
 
 /// Migrate Ecore sources in an explicit resource set. Every Ecore input needs an
-/// output URI. Other source bytes/IDs are retained, with dependency edges updated;
-/// this does not claim that their grammar or behavior has been compiled.
+/// output URI except the exact installed standard Ecore source, which can be
+/// retained as a dependency by omitting its output URI. Other source bytes and
+/// identities are retained, with dependency edges updated.
 pub fn migrate_ecore_bundle(
     bundle: DefinitionBundle,
     targets: &BTreeMap<SourceId, String>,
@@ -255,7 +256,10 @@ pub fn migrate_ecore_bundle_with_limits(
     };
     let mut converted = Vec::new();
     for source in &bundle.sources {
-        if source.kind != SourceKind::Ecore {
+        if source.kind != SourceKind::Ecore
+            || (crate::definitions::compiler::is_pinned_standard_ecore(source)
+                && !targets.contains_key(&source.id))
+        {
             converted.push(source.clone());
             continue;
         }
@@ -455,6 +459,18 @@ pub(super) fn rewrite_references(
             let document = resources
                 .document(&declaration.source)
                 .map_err(|e| fail(source, e))?;
+            if crate::definitions::compiler::is_pinned_standard_ecore(&document.source)
+                && !targets.contains_key(&declaration.source)
+            {
+                // The installed source is carried through unchanged. Preserve
+                // the exact fragment and use the same canonical URI as a
+                // direct reference to the standard library.
+                let (_, fragment) = href
+                    .split_once('#')
+                    .ok_or_else(|| fail(source, "Standard Ecore reference requires a fragment"))?;
+                out.insert(href.into(), format!("{ECORE}#{fragment}"));
+                continue;
+            }
             let target_uri = match targets.get(&declaration.source) {
                 Some(uri) => uri,
                 None if document.source.kind == SourceKind::Rcore => &document.source.id.uri,
@@ -555,4 +571,58 @@ fn target_fragment(root: &Node, path: &[usize]) -> Option<String> {
         node = child;
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod retained_standard_tests {
+    use super::*;
+    use crate::definitions::compiler::standard_datatype_source;
+
+    #[test]
+    fn migration_preserves_installed_ecore_and_resolves_relative_datatype() {
+        let standard = standard_datatype_source();
+        let mut source = DefinitionSource::new(
+            "http://www.eclipse.org/emf/2002/consumer.ecore",
+            SourceKind::Ecore,
+            r##"<e:EPackage xmlns:e="http://www.eclipse.org/emf/2002/Ecore"
+                xmlns:x="http://www.w3.org/2001/XMLSchema-instance" name="consumer"
+                nsURI="urn:consumer" nsPrefix="consumer">
+              <eClassifiers x:type="e:EClass" name="Item">
+                <eStructuralFeatures x:type="e:EAttribute" name="name"
+                    eType="e:EDataType Ecore#//EString"/>
+              </eClassifiers>
+            </e:EPackage>"##,
+        );
+        source.dependencies.push(standard.id.clone());
+        let bundle = DefinitionBundle {
+            version: 1,
+            sources: vec![source.clone(), standard.clone()],
+            namespaces: vec![],
+        };
+        let targets = BTreeMap::from([(source.id.clone(), "memory:/consumer.rcore".into())]);
+        let report = migrate_ecore_bundle(bundle, &targets).unwrap();
+        let converted = report
+            .converted
+            .unwrap_or_else(|| panic!("{:?}", report.reports));
+        assert_eq!(report.reports.len(), 1);
+        assert_eq!(converted.sources[1], standard);
+        assert_eq!(
+            converted.sources[0].dependencies,
+            std::slice::from_ref(&standard.id)
+        );
+        let output = &converted.sources[0].text;
+        assert!(output.contains("attr name: EString [0,1]"), "{output}");
+
+        let mut nonstandard = standard;
+        nonstandard.text.push(' ');
+        nonstandard.id = SourceId::for_text(&nonstandard.id.uri, &nonstandard.text);
+        source.dependencies = vec![nonstandard.id.clone()];
+        let bundle = DefinitionBundle {
+            version: 1,
+            sources: vec![nonstandard, source],
+            namespaces: vec![],
+        };
+        let error = migrate_ecore_bundle(bundle, &targets).unwrap_err();
+        assert_eq!(error.message, "Missing explicit output URI");
+    }
 }

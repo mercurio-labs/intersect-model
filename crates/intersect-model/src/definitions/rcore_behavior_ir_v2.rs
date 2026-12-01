@@ -80,7 +80,7 @@ impl OwnershipOp {
         matches!(self, Self::Container | Self::AsType)
     }
 }
-/// String-valued primitives of one operand.
+/// Scalar primitives of one operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextOp {
     /// `hex(text)`: lowercase hexadecimal of the UTF-8 bytes of `text`.
@@ -89,6 +89,8 @@ pub enum TextOp {
     Identity,
     /// `resource(object)`: the URI of the resource that holds the object.
     Resource,
+    /// Whether the operand denotes an unresolved reference target.
+    IsUnresolved,
 }
 impl TextOp {
     pub fn named(name: &str) -> Option<Self> {
@@ -96,7 +98,15 @@ impl TextOp {
             "hex" => Some(Self::Hex),
             "identity" => Some(Self::Identity),
             "resource" => Some(Self::Resource),
+            "isUnresolved" => Some(Self::IsUnresolved),
             _ => None,
+        }
+    }
+    pub fn result(self) -> Scalar {
+        if self == Self::IsUnresolved {
+            Scalar::Bool
+        } else {
+            Scalar::String
         }
     }
     /// Whether the operand is a model object (otherwise a String).

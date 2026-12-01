@@ -473,6 +473,7 @@ fn model_drive(
     let mut driver = MetadataDriver::new(bundle, resources, limits);
     let events = Rc::new(RefCell::new(vec![]));
     let mut advances = 0;
+    let advance_limit = limits.source_bytes.saturating_mul(8).max(100_000);
     loop {
         driver = std::hint::black_box(driver);
         let lease = Rc::new(Meter {
@@ -485,7 +486,7 @@ fn model_drive(
             let mut result = None;
             for _ in 0..quantum {
                 advances += 1;
-                assert!(advances < 100_000);
+                assert!(advances < advance_limit);
                 if let Err(error) = driver.advance(&bridge, &context) {
                     result = Some(Err(error));
                     break;
@@ -533,7 +534,7 @@ fn model_query_driver_preserves_frozen_projection_identities_and_errors_with_fre
                 &requested[0],
                 name,
                 resources.clone(),
-                ParseLimits { source_bytes: 1 },
+                ParseLimits::default(),
                 quantum,
             );
             assert_eq!(outcome.unwrap(), expected, "case {case}");
@@ -579,21 +580,14 @@ fn model_query_driver_rechecks_default_sources_before_receiver_and_never_reuses_
             expression: expression.clone(),
             name: name.into(),
         }
-        .resolve(
-            &invalid,
-            ParseLimits {
-                source_bytes: 400_000,
-            },
-        );
+        .resolve(&invalid, ParseLimits::default());
         assert!(expected.is_err());
         let (observed, _, _) = model_drive(
             &invalid,
             &expression,
             name,
             resources.clone(),
-            ParseLimits {
-                source_bytes: 400_000,
-            },
+            ParseLimits::default(),
             3,
         );
         assert_eq!(observed.unwrap(), expected);
@@ -618,6 +612,47 @@ fn model_query_driver_rechecks_default_sources_before_receiver_and_never_reuses_
         expected
     );
 }
+#[test]
+fn model_feature_query_keeps_explicit_source_limits() {
+    let source = DefinitionSource::new(
+        "memory:large-feature-owner.rcore",
+        SourceKind::Rcore,
+        format!(
+            "{}rcore 1; package example.feature version \"1\"; metamodel \"urn:feature\" prefix m {{ class Owner {{ attr name: String [0,1]; }} }}",
+            " ".repeat(270_000)
+        ),
+    );
+    let expression = Type::Classifier {
+        declaration: DeclarationId {
+            source: source.id.clone(),
+            path: vec![0],
+        },
+        arguments: vec![],
+        raw: false,
+    };
+    let bundle = DefinitionBundle {
+        version: 1,
+        sources: vec![source],
+        namespaces: vec![],
+    };
+    let limits = ParseLimits {
+        source_bytes: 400_000,
+    };
+    let resources = ResourceSet::new_with_limits(&bundle, limits).unwrap();
+    let short = model_drive(
+        &bundle,
+        &expression,
+        "name",
+        resources.clone(),
+        ParseLimits::default(),
+        256,
+    )
+    .0;
+    assert!(matches!(short, Ok(Err(message)) if message.contains("source size budget")));
+    let result = model_drive(&bundle, &expression, "name", resources, limits, 256).0;
+    assert!(matches!(result, Ok(Ok(Target::Feature(_)))), "{result:?}");
+}
+
 #[test]
 fn model_query_driver_cancellation_is_terminal_and_publishes_no_partial_reply() {
     let (bundle, requested, name) = crate::definitions::runtime_schema_test_inputs::fixture(0);

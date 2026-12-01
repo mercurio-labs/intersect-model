@@ -187,6 +187,12 @@ pub trait ZoneResolver {
         local: DateFields,
         calendar: Calendar,
     ) -> Result<Option<(i32, usize)>, String>;
+
+    /// Select an offset for local fields without a recognized zone suffix.
+    /// Returning `None` selects the policy's fixed fallback offset.
+    fn resolve_unzoned(&self, _: DateFields, _: Calendar) -> Result<Option<i32>, String> {
+        Ok(None)
+    }
 }
 
 /// No named-zone database. Numeric offsets remain available.
@@ -300,7 +306,10 @@ fn numeric_zone(text: &str) -> Option<(i32, usize)> {
         }
         return Some((sign * (hour * 60 + minute), 3 + cursor + 3));
     }
-    let bytes = text.as_bytes();
+    // Signed numeric offsets accept horizontal padding. GMT and host-supplied
+    // zone names are still matched at the original suffix boundary.
+    let offset = text.trim_start_matches([' ', '\t']);
+    let bytes = offset.as_bytes();
     let sign = match bytes.first()? {
         b'+' => 1,
         b'-' => -1,
@@ -315,18 +324,21 @@ fn numeric_zone(text: &str) -> Option<(i32, usize)> {
     if hour > 23 || minute > 59 {
         return None;
     }
-    Some((sign * (hour * 60 + minute), 5))
+    Some((sign * (hour * 60 + minute), text.len() - offset.len() + 5))
 }
 
 impl DatePolicy {
-    pub fn parse(self, text: &str, zones: &impl ZoneResolver) -> Result<ParsedDate, String> {
+    pub fn parse(
+        self,
+        text: &str,
+        zones: &(impl ZoneResolver + ?Sized),
+    ) -> Result<ParsedDate, String> {
         offset_millis(self.default_offset_minutes)?;
         for index in 0..5 {
             let Some((fields, mut consumed)) = fields_for_format(text, index) else {
                 continue;
             };
-            let mut offset = self.default_offset_minutes;
-            if index == 0 {
+            let offset = if index == 0 {
                 let suffix = text.get(consumed..).ok_or("Invalid date cursor")?;
                 let zone = match numeric_zone(suffix) {
                     Some(zone) => Some(zone),
@@ -339,12 +351,20 @@ impl DatePolicy {
                     return Err("Zone resolver returned an invalid consumed span".into());
                 }
                 offset_millis(selected)?;
-                offset = selected;
                 consumed += count;
-            }
+                Some(selected)
+            } else {
+                None
+            };
             if self.require_full_input && consumed != text.len() {
                 continue;
             }
+            let offset = match offset {
+                Some(offset) => offset,
+                None => zones
+                    .resolve_unzoned(fields, self.calendar)?
+                    .unwrap_or(self.default_offset_minutes),
+            };
             return Ok(ParsedDate {
                 value: DateValue::from_fields(fields, self.calendar, offset)?,
                 consumed,
@@ -399,4 +419,34 @@ pub(super) fn format(value: &serde_json::Value) -> Result<String, String> {
     let instant: DateValue = serde_json::from_value(value.clone())
         .map_err(|error| format!("Invalid date wire: {error}"))?;
     ECORE_POLICY.format(instant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DatePolicy, ECORE_POLICY, NoNamedZones};
+
+    #[test]
+    fn numeric_zone_consumes_horizontal_padding_before_the_sign() {
+        let strict = DatePolicy {
+            require_full_input: true,
+            ..ECORE_POLICY
+        };
+        for (text, milliseconds) in [
+            ("1970-01-01T00:00:00.123 +0100", -3_599_877),
+            ("1970-01-01T00:00:00.123\t-0130", 5_400_123),
+            ("1970-01-01T00:00:00.123 \t+0530", -19_799_877),
+        ] {
+            let parsed = strict.parse(text, &NoNamedZones).unwrap();
+            assert_eq!(parsed.value.milliseconds(), milliseconds);
+            assert_eq!(parsed.consumed, text.len());
+            assert_eq!(parsed.format_index, 0);
+        }
+        for suffix in ["\n+0100", "\u{a0}+0100", " GMT+01:30", " +01:30"] {
+            let text = format!("1970-01-01T00:00:00.123{suffix}");
+            assert!(strict.parse(&text, &NoNamedZones).is_err(), "{suffix:?}");
+            let parsed = ECORE_POLICY.parse(&text, &NoNamedZones).unwrap();
+            assert_eq!(parsed.value.milliseconds(), 123, "{suffix:?}");
+            assert_eq!(parsed.format_index, 1, "{suffix:?}");
+        }
+    }
 }

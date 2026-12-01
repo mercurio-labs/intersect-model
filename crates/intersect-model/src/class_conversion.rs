@@ -1,6 +1,13 @@
 //! Language-owned portable class descriptors. Never loads or reflects host classes.
+use crate::{
+    core::{query::QueryBudget, storage::ModelRead},
+    definitions::{
+        compiler::class_descriptor_datatype, conversion::ConversionRegistry, schema::Schema,
+    },
+    ecore_features::{class_key, read_value, require_class, require_revision},
+};
 use intersect_model::definitions::conversion::{
-    ConversionContract, ConversionProvider, ProviderId,
+    ConversionContract, ConversionProvider, InvocationContext, ProviderId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +24,91 @@ const PRIMITIVES: [(&str, &str); 9] = [
     ("short", "S"),
     ("void", "V"),
 ];
+
+/// Project a classifier's live instance name through the selected portable
+/// `EJavaClass` provider. An unregistered name is absent from the portable
+/// catalog. Provider and observer errors remain visible to the caller.
+pub fn read_instance_class(
+    schema: &Schema,
+    store: &dyn ModelRead,
+    classifier: &str,
+    registry: &ConversionRegistry<'_>,
+    budget: &mut QueryBudget,
+) -> Result<Value, String> {
+    require_revision(schema, store, budget)?;
+    let eclassifier = class_key(schema, "EClassifier", budget)?;
+    require_class(schema, store, classifier, eclassifier, budget)?;
+    let datatype = class_descriptor_datatype()?;
+    let provider = &registry.require(datatype)?.provider;
+    if provider.name != "ecore.class" || provider.version != "1" {
+        return Err("Instance class requires the selected Ecore class descriptor provider".into());
+    }
+    let class_name = read_value(store, classifier, "instanceClassName", budget)?;
+    let name = match class_name {
+        Value::String(name) => {
+            budget.charge_many(name.len().div_ceil(256))?;
+            name
+        }
+        Value::Null => match read_value(store, classifier, "instanceTypeName", budget)? {
+            Value::String(name) => {
+                budget.charge_many(name.len().div_ceil(256))?;
+                erase_type_name(&name)?
+            }
+            Value::Null => return Ok(Value::Null),
+            _ => return Err("Invalid Ecore instanceTypeName value".into()),
+        },
+        _ => return Err("Invalid Ecore instanceClassName value".into()),
+    };
+    if name == "void" {
+        return Ok(Value::Null);
+    }
+    registry.lookup_datatype(datatype, &descriptor_name(&name)?)
+}
+
+fn erase_type_name(name: &str) -> Result<String, String> {
+    let (base, suffix) = if let Some((base, arguments)) = name.split_once('<') {
+        let (_, suffix) = arguments
+            .rsplit_once('>')
+            .ok_or("Unclosed Ecore instance type arguments")?;
+        (base, suffix)
+    } else {
+        let split = name.find('[').unwrap_or(name.len());
+        name.split_at(split)
+    };
+    let base = if name.contains('.')
+        || PRIMITIVES
+            .iter()
+            .any(|(primitive, _)| *primitive == base && base != "void")
+    {
+        base
+    } else {
+        "java.lang.Object"
+    };
+    Ok(format!("{base}{suffix}"))
+}
+
+fn descriptor_name(name: &str) -> Result<String, String> {
+    if name.starts_with('[') {
+        return Ok(name.to_owned());
+    }
+    let Some(split) = name.find('[') else {
+        return Ok(name.to_owned());
+    };
+    let (base, array) = name.split_at(split);
+    if !array.as_bytes().chunks(2).all(|pair| pair == b"[]") {
+        return Err("Invalid Ecore instance class array suffix".into());
+    }
+    let rank = u8::try_from(array.len() / 2).map_err(|_| "Class array rank exceeds 255")?;
+    let mut descriptor = "[".repeat(usize::from(rank));
+    if let Some((_, code)) = PRIMITIVES.iter().find(|(primitive, _)| *primitive == base) {
+        descriptor.push_str(code);
+    } else {
+        descriptor.push('L');
+        descriptor.push_str(base);
+        descriptor.push(';');
+    }
+    Ok(descriptor)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -84,12 +176,9 @@ impl ClassConverter {
         Ok(Self { contract, names })
     }
 
-    fn named(&self, name: &str) -> Result<Component, String> {
-        let identity = self
-            .names
-            .get(name)
-            .ok_or_else(|| format!("Unresolved portable class descriptor {name:?}"))?;
-        Ok(Component::Named {
+    fn named(&self, name: &str) -> Option<Component> {
+        let identity = self.names.get(name)?;
+        Some(Component::Named {
             name: name.into(),
             identity: identity.clone(),
         })
@@ -134,35 +223,18 @@ impl ConversionProvider for ClassConverter {
         &self.contract
     }
     fn parse(&self, text: &str) -> Result<Value, String> {
-        let rank = text.bytes().take_while(|byte| *byte == b'[').count();
-        let dimensions = u8::try_from(rank).map_err(|_| "Class array rank exceeds 255")?;
-        let component = if rank == 0 {
-            if PRIMITIVES.iter().any(|(name, _)| *name == text) {
-                Component::Primitive { name: text.into() }
-            } else {
-                self.named(text)?
-            }
-        } else {
-            let suffix = &text[rank..];
-            if let Some((name, _)) = PRIMITIVES.iter().find(|(_, code)| *code == suffix) {
-                Component::Primitive {
-                    name: (*name).into(),
-                }
-            } else {
-                let name = suffix
-                    .strip_prefix('L')
-                    .and_then(|s| s.strip_suffix(';'))
-                    .ok_or("Invalid array class descriptor")?;
-                self.named(name)?
-            }
-        };
-        let descriptor = Descriptor {
-            component,
-            dimensions,
-        };
-        self.check(&descriptor)?;
-        serde_json::to_value(descriptor).map_err(|error| error.to_string())
+        self.lookup_descriptor(text)?
+            .ok_or_else(|| format!("Unresolved portable class descriptor {text:?}"))
     }
+    fn lookup_observed(
+        &self,
+        text: &str,
+        context: &InvocationContext,
+    ) -> Result<Option<Value>, String> {
+        context.work(text.len())?;
+        self.lookup_descriptor(text)
+    }
+
     fn format(&self, value: &Value) -> Result<String, String> {
         let descriptor = self.decode(value)?;
         let mut result = "[".repeat(usize::from(descriptor.dimensions));
@@ -195,5 +267,43 @@ impl ConversionProvider for ClassConverter {
     }
     fn default_value(&self) -> Result<Option<Value>, String> {
         Ok(None)
+    }
+}
+
+impl ClassConverter {
+    fn lookup_descriptor(&self, text: &str) -> Result<Option<Value>, String> {
+        let rank = text.bytes().take_while(|byte| *byte == b'[').count();
+        let dimensions = u8::try_from(rank).map_err(|_| "Class array rank exceeds 255")?;
+        let component = if rank == 0 {
+            if PRIMITIVES.iter().any(|(name, _)| *name == text) {
+                Some(Component::Primitive { name: text.into() })
+            } else {
+                self.named(text)
+            }
+        } else {
+            let suffix = &text[rank..];
+            if let Some((name, _)) = PRIMITIVES.iter().find(|(_, code)| *code == suffix) {
+                Some(Component::Primitive {
+                    name: (*name).into(),
+                })
+            } else {
+                let name = suffix
+                    .strip_prefix('L')
+                    .and_then(|s| s.strip_suffix(';'))
+                    .ok_or("Invalid array class descriptor")?;
+                self.named(name)
+            }
+        };
+        let Some(component) = component else {
+            return Ok(None);
+        };
+        let descriptor = Descriptor {
+            component,
+            dimensions,
+        };
+        self.check(&descriptor)?;
+        serde_json::to_value(descriptor)
+            .map(Some)
+            .map_err(|error| error.to_string())
     }
 }

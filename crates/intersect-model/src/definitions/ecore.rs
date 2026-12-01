@@ -14,6 +14,9 @@ pub(crate) use observation::ParserObservation;
 mod document_preparation;
 pub use document_preparation::OwnedDocumentPreparation;
 use observation::RECORD_BYTES;
+#[path = "ecore_feature_defaults.rs"]
+mod feature_defaults;
+pub use feature_defaults::{FeatureDefaultType, feature_default_value};
 
 pub const ECORE: &str = "http://www.eclipse.org/emf/2002/Ecore";
 pub const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";

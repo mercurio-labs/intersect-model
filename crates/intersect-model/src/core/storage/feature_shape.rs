@@ -118,7 +118,16 @@ impl FeatureShape {
     pub(super) fn advance(
         &mut self,
         value: Option<ValueView<'_>>,
+        charge: impl FnMut() -> StorageResult<()>,
+    ) -> StorageResult<bool> {
+        self.advance_with_occurrences(value, charge, |_, _| false)
+    }
+
+    pub(super) fn advance_with_occurrences(
+        &mut self,
+        value: Option<ValueView<'_>>,
         mut charge: impl FnMut() -> StorageResult<()>,
+        permits_repeat: impl FnOnce(usize, ValueView<'_>) -> bool,
     ) -> StorageResult<bool> {
         if let Some(cleanup) = self.cleanup.as_mut() {
             if cleanup.len() > 0 {
@@ -136,7 +145,7 @@ impl FeatureShape {
                 .and_then(|v| v.collection())
                 .and_then(|v| v.get(self.next))
                 .ok_or("Missing uniqueness value")?;
-            if !self.seen.insert(atom.to_json()) {
+            if !self.seen.insert(atom.to_json()) && !permits_repeat(self.next, atom) {
                 return Err(format!("Duplicate value: {}", self.label));
             }
             self.next += 1;

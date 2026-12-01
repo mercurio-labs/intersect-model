@@ -128,6 +128,32 @@ fn canonical_errors_remain_exact_and_precede_invalid_bundle_source_and_selection
     }
 }
 #[test]
+fn canonical_scan_admits_only_the_exact_standard_ecore_library() {
+    use crate::definitions::compiler::{require_canonical_sources, standard_datatype_source};
+
+    let (mut bundle, entry, _) = fixture();
+    let standard = standard_datatype_source();
+    bundle.sources.push(standard.clone());
+    require_canonical_sources(&bundle).unwrap();
+
+    let renamed = DefinitionSource::new("memory:/Ecore.ecore", SourceKind::Ecore, &standard.text);
+    let edited = DefinitionSource::new(
+        &standard.id.uri,
+        SourceKind::Ecore,
+        format!("{}\n", standard.text),
+    );
+    let mut changed_dependencies = standard;
+    changed_dependencies.dependencies.push(entry);
+    for source in [renamed, edited, changed_dependencies] {
+        *bundle.sources.last_mut().unwrap() = source;
+        bundle.validate().unwrap();
+        let error = require_canonical_sources(&bundle).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(error.span.source, bundle.sources.last().unwrap().id);
+    }
+}
+
+#[test]
 fn canonical_traversal_preserves_complete_schema_fees_observers_and_boundary_recovery() {
     let (bundle, entry, types) = fixture();
     let old_meter = Rc::new(Meter::default());

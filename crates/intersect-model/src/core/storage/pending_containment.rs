@@ -1,7 +1,6 @@
-//! Narrow canonical stored-containment navigation during pending linking.
-//! This is not a structural audit, semantic ownership provider or publication
-//! capability. Noncontainment references and incomplete lower bounds are outside
-//! its contract. Keep the borrowed view immutable and discard before any write.
+//! Narrow containment navigation during pending linking.
+//! Noncontainment references and incomplete lower bounds are outside this
+//! index's contract. Keep the borrowed view immutable and discard before a write.
 use super::{
     FeatureShape, ModelRead, OwnershipIndex, ReferenceView, Schema, StorageResult, ValueView,
 };
@@ -9,6 +8,10 @@ use crate::definitions::{
     conversion::InvocationContext,
     generic_types::RuntimeType,
     schema::{EffectiveFeaturePreparation, ReferenceConformancePreparation, ScopeSchema},
+};
+use crate::{
+    core::query::{DerivedValues, QueryBudget},
+    semantic_bindings::BorrowedBindingWork,
 };
 use std::collections::BTreeSet;
 
@@ -21,9 +24,10 @@ pub enum ContainmentNavigation {
     Roots,
 }
 
-/// A borrowed index of ONLY source-declared, nonderived stored containment.
+/// A borrowed index of source-declared containment.
 /// It retains identities and edges, never model values or a copied graph.
-/// Derived aliases are recorded separately and never introduce physical edges.
+/// The default constructor records derived aliases without adding edges.
+/// An explicitly installed provider can contribute checked derived edges.
 /// The lifetime prevents ordinary mutation of the borrowed view; arbitrary
 /// ModelRead adapters must honor their existing stable-view contract as well.
 pub struct PendingContainmentIndex<'a> {
@@ -36,6 +40,33 @@ impl<'a> PendingContainmentIndex<'a> {
     pub fn prepare(
         store: &'a dyn ModelRead,
         schema: &'a Schema,
+        observation: &InvocationContext<'_>,
+    ) -> StorageResult<Self> {
+        Self::prepare_inner(store, schema, None, observation)
+    }
+
+    /// Add the containment edges supplied by a revision-bound language provider.
+    /// Unhandled derived members remain marked as unresolved. The resulting
+    /// view lends ownership to existing objects without writing model slots.
+    /// Discard it when either the store or the provider's link state changes.
+    pub fn prepare_with_derived(
+        store: &'a dyn ModelRead,
+        schema: &'a Schema,
+        provider: &dyn DerivedValues,
+        budget: &mut QueryBudget,
+    ) -> StorageResult<Self> {
+        budget.charge()?;
+        if provider.schema_revision() != Some(schema.revision.as_str()) {
+            return Err("Derived containment provider belongs to another schema revision".into());
+        }
+        let work = BorrowedBindingWork::bind(budget);
+        Self::prepare_inner(store, schema, Some((provider, &work)), &work.observer())
+    }
+
+    fn prepare_inner(
+        store: &'a dyn ModelRead,
+        schema: &'a Schema,
+        derived: Option<(&dyn DerivedValues, &BorrowedBindingWork<'_>)>,
         observation: &InvocationContext<'_>,
     ) -> StorageResult<Self> {
         let mut result = Self {
@@ -84,24 +115,39 @@ impl<'a> PendingContainmentIndex<'a> {
                     if !field.reference {
                         return Err("Containment feature is not a reference".into());
                     }
-                    let value = object
+                    let raw = object
                         .value(&field.name)
                         .or_else(|| Some(ValueView::json(&field.default)));
-                    if field.derived {
-                        result.ownership.derived(id, observation)?;
-                        if value.is_some_and(|value| {
+                    let computed;
+                    let value = if field.derived {
+                        if raw.is_some_and(|value| {
                             !value.is_null()
                                 && value.collection().is_none_or(|list| !list.is_empty())
                         }) {
                             return Err("Derived containment has raw stored values".into());
                         }
-                        continue;
-                    }
-                    if field.volatile {
-                        return Err(
-                            "Volatile containment requires an explicit ownership provider".into(),
-                        );
-                    }
+                        let Some((provider, work)) = derived else {
+                            result.ownership.derived(id, observation)?;
+                            continue;
+                        };
+                        observation.work(1)?;
+                        if !provider.supports(object.class(), &field.name) {
+                            result.ownership.derived(id, observation)?;
+                            continue;
+                        }
+                        computed = work.read_callback(|budget| {
+                            provider.read(store, id, &field.name, budget)
+                        })?;
+                        Some(ValueView::json(&computed))
+                    } else {
+                        if field.volatile {
+                            return Err(
+                                "Volatile containment requires an explicit ownership provider"
+                                    .into(),
+                            );
+                        }
+                        raw
+                    };
                     let healthy = |observation: &InvocationContext<'_>| result.check(observation);
                     let mut shape = FeatureShape::new_observed(
                         object.class(),
@@ -138,7 +184,11 @@ impl<'a> PendingContainmentIndex<'a> {
                         let target = atom
                             .as_str()
                             .ok_or("Containment target must be an identity")?;
-                        let target_class = result.object(target, observation)?;
+                        let target_class = result.object_in_resource(
+                            target,
+                            field.derived.then(|| object.resource()),
+                            observation,
+                        )?;
                         let mut conformance = ReferenceConformancePreparation::new_observed(
                             object.class(),
                             &field.name,
@@ -178,6 +228,14 @@ impl<'a> PendingContainmentIndex<'a> {
         })
     }
     fn object(&self, id: &str, observation: &InvocationContext<'_>) -> StorageResult<String> {
+        self.object_in_resource(id, None, observation)
+    }
+    fn object_in_resource(
+        &self,
+        id: &str,
+        resource: Option<&str>,
+        observation: &InvocationContext<'_>,
+    ) -> StorageResult<String> {
         self.check(observation)?;
         observation.work(1)?;
         let mut class = None;
@@ -190,6 +248,9 @@ impl<'a> PendingContainmentIndex<'a> {
             {
                 return Err("Pending containment object has a foreign source/type identity".into());
             }
+            if resource.is_some_and(|resource| resource != object.resource()) {
+                return Err("Derived containment target belongs to another resource".into());
+            }
             observation.retain_storage(object.class().len())?;
             class = Some(object.class().to_owned());
             Ok(())
@@ -199,12 +260,11 @@ impl<'a> PendingContainmentIndex<'a> {
         }
         class.ok_or_else(|| "Pending containment adapter did not inspect its object".into())
     }
-    /// Whether computed containment aliases exist. They were NOT used as edges;
-    /// callers must not describe this index as complete language ownership.
+    /// Whether derived members remain outside this view's ownership edges.
     pub fn has_derived_aliases(&self) -> bool {
         self.ownership.has_derived_owners()
     }
-    /// Return one selected-type-filtered canonical physical result. Ancestors
+    /// Return one selected-type-filtered containment result. Ancestors
     /// are nearest-first; Contents uses effective feature then occurrence order.
     pub fn page(
         &self,

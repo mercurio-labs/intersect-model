@@ -10,6 +10,265 @@ fn wrap(body: &str) -> String {
         r#"<e:EPackage xmlns:e="http://www.eclipse.org/emf/2002/Ecore" xmlns:x="http://www.w3.org/2001/XMLSchema-instance" name="g" nsURI="urn:g">{body}</e:EPackage>"#
     )
 }
+
+#[test]
+fn erased_class_descriptor_projection_is_exact_and_explicitly_selected() {
+    use intersect_model::{
+        conversion::build_catalog_policies,
+        definitions::{
+            compiler::{materialize_runtime_bundle, standard_datatype, standard_datatype_source},
+            conversion::{ConversionContract, ProviderId},
+            generic_types::{RuntimeType, Type},
+            resources::ResourceSet,
+        },
+    };
+    let standard = standard_datatype_source();
+    let mut source = DefinitionSource::new(
+        "memory:/class-descriptor-projection.ecore",
+        SourceKind::Ecore,
+        wrap(
+            r##"
+      <eClassifiers x:type="e:EDataType" name="EJavaClass" instanceClassName="java.lang.Class"><eTypeParameters name="T"/></eClassifiers>
+      <eClassifiers x:type="e:EClass" name="Root">
+        <eStructuralFeatures x:type="e:EAttribute" name="descriptor">
+          <eGenericType eClassifier="http://www.eclipse.org/emf/2002/Ecore#//EJavaClass"><eTypeArguments/></eGenericType>
+        </eStructuralFeatures>
+        <eStructuralFeatures x:type="e:EAttribute" name="bounded">
+          <eGenericType eClassifier="http://www.eclipse.org/emf/2002/Ecore#//EJavaClass">
+            <eTypeArguments><eUpperBound eClassifier="#//Root"/></eTypeArguments>
+          </eGenericType>
+        </eStructuralFeatures>
+        <eStructuralFeatures x:type="e:EAttribute" name="sameName">
+          <eGenericType eClassifier="#//EJavaClass"><eTypeArguments/></eGenericType>
+        </eStructuralFeatures>
+      </eClassifiers>
+    "##,
+        ),
+    );
+    source.dependencies.push(standard.id.clone());
+    let original = DefinitionBundle {
+        version: 1,
+        sources: vec![standard, source.clone()],
+        namespaces: vec![],
+    };
+    let uri = "memory:/class-descriptor-projection.rcore";
+    let migration = intersect_model::migration::migrate_ecore_bundle_with_limits(
+        original,
+        &[(source.id, uri.into())].into(),
+        Default::default(),
+    )
+    .unwrap();
+    let bundle = migration
+        .converted
+        .unwrap_or_else(|| panic!("{:?}", migration.reports));
+    let source = bundle
+        .sources
+        .iter()
+        .find(|source| source.id.uri == uri)
+        .unwrap();
+    let resources = ResourceSet::new(&bundle).unwrap();
+    let receiver = RuntimeType::new(Type::Classifier {
+        declaration: resources.resolve(&source.id, "#//Root").unwrap(),
+        arguments: vec![],
+        raw: false,
+    })
+    .unwrap();
+    let descriptor = standard_datatype("EJavaClass").unwrap();
+    let registry = build_catalog_policies(
+        &bundle,
+        &[ConversionContract {
+            declarations: vec![],
+            members: vec![],
+            datatype: descriptor.declaration().clone(),
+            provider: ProviderId {
+                name: "ecore.class".into(),
+                version: "1".into(),
+            },
+            serializable: descriptor.serializable(),
+        }],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let load = |conversions| {
+        materialize_runtime_bundle(
+            &bundle,
+            &source.id,
+            "urn:g",
+            std::slice::from_ref(&receiver),
+            conversions,
+        )
+        .unwrap()
+    };
+    let schema = load(Some(&registry));
+    let owner = schema.class_key_for_type(&receiver).unwrap();
+    let fields = schema.features(owner).unwrap();
+    let selected = &fields["descriptor"];
+    assert_eq!(selected.datatype.as_ref(), Some(descriptor.declaration()));
+    assert_eq!(
+        schema
+            .runtime_attribute_lexical_target(owner, "descriptor")
+            .unwrap(),
+        Some(selected.target.as_str())
+    );
+    let converted = schema
+        .parse_runtime_attribute(owner, "descriptor", "java.lang.String", Some(&registry))
+        .unwrap();
+    assert_eq!(
+        registry.format_datatype(&descriptor, &converted).unwrap(),
+        "java.lang.String"
+    );
+    assert!(
+        schema
+            .validate_runtime_attribute(
+                owner,
+                selected,
+                &serde_json::json!("java.lang.String"),
+                Some(&registry)
+            )
+            .is_err()
+    );
+    for name in ["bounded", "sameName"] {
+        assert!(fields[name].datatype.is_none());
+        assert_eq!(
+            schema
+                .runtime_attribute_lexical_target(owner, name)
+                .unwrap(),
+            None
+        );
+    }
+    let unselected = load(None);
+    assert_eq!(
+        unselected
+            .runtime_attribute_lexical_target(owner, "descriptor")
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn explicit_runtime_roots_select_sibling_sources_without_adding_dependency_edges() {
+    use intersect_model::definitions::{
+        compiler::materialize_runtime_bundle_with_limits,
+        declarations::DeclarationCollection,
+        generic_types::{RuntimeType, Type},
+        model_definition::{CompiledStructure, PhysicalInputCapture, StructureSelection},
+        resources::ResourceSet,
+    };
+
+    let primary = DefinitionSource::new(
+        "memory:/catalog.rcore",
+        SourceKind::Rcore,
+        r#"rcore 1; package catalog version "1";
+           metamodel "urn:catalog" prefix catalog {
+               abstract class Entry {}
+               class Catalog { ref entries: Entry [0,*] containment; }
+           }"#,
+    );
+    let mut extension = DefinitionSource::new(
+        "memory:/product.rcore",
+        SourceKind::Rcore,
+        r#"rcore 1; package product version "1";
+           metamodel "urn:product" prefix product {
+               class Product extends external "memory:/catalog.rcore#//Entry" {
+                   attr name: String [0,1];
+               }
+           }"#,
+    );
+    extension.dependencies.push(primary.id.clone());
+    let unused = DefinitionSource::new(
+        "memory:/unused.rcore",
+        SourceKind::Rcore,
+        r#"rcore 1; package unused version "1";
+           metamodel "urn:unused" prefix unused {
+               class Unused { ref missing: external "memory:/absent.rcore#//Absent" [0,1]; }
+           }"#,
+    );
+    let mut bundle = DefinitionBundle {
+        version: 1,
+        sources: vec![primary.clone(), extension.clone(), unused],
+        namespaces: vec![],
+    };
+    let resources = ResourceSet::new(&bundle).unwrap();
+    let requested = [
+        (&primary.id, "#//Catalog"),
+        (&primary.id, "#//Entry"),
+        (&extension.id, "#//Product"),
+    ]
+    .map(|(source, fragment)| {
+        RuntimeType::new(Type::Classifier {
+            declaration: resources.resolve(source, fragment).unwrap(),
+            arguments: vec![],
+            raw: false,
+        })
+        .unwrap()
+    });
+    let root = StructureSelection {
+        bundle: &bundle,
+        entry: &primary.id,
+        namespace: "urn:catalog",
+        materialized_types: &requested,
+    };
+    let compiled = CompiledStructure::prepare(
+        root,
+        DeclarationCollection::Classifiers,
+        PhysicalInputCapture::None,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(compiled.schema().uri, "urn:catalog");
+    assert_eq!(compiled.schema().classes.len(), 3);
+    assert!(
+        compiled
+            .declarations()
+            .packages()
+            .contains_key("urn:product")
+    );
+    assert!(
+        !compiled
+            .declarations()
+            .packages()
+            .contains_key("urn:unused")
+    );
+    assert_eq!(
+        compiled.schema(),
+        &materialize_runtime_bundle_with_limits(
+            &bundle,
+            &primary.id,
+            "urn:catalog",
+            &requested,
+            None,
+            Default::default()
+        )
+        .unwrap(),
+    );
+    assert_eq!(compiled.sources().source(&primary.id).unwrap(), &primary);
+    let schema = compiled.into_schema();
+    let entry = schema
+        .class_key(&primary.id, "urn:catalog", "Entry")
+        .unwrap();
+    let product = schema
+        .class_key(&extension.id, "urn:product", "Product")
+        .unwrap();
+    assert!(schema.conforms(product, entry));
+
+    bundle.sources[1].dependencies.clear();
+    let error = materialize_runtime_bundle_with_limits(
+        &bundle,
+        &primary.id,
+        "urn:catalog",
+        &requested,
+        None,
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.message.contains("undeclared exact dependency"),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn concrete_generic_operations_defaults_and_supertypes_use_existing_schema_services() {
     let text = wrap(

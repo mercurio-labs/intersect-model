@@ -1,5 +1,6 @@
 //! Checked custom conversion contracts; algorithms are supplied by language packages.
-use crate::definitions::{datatypes::Datatype, resources::DeclarationId};
+use crate::definitions::scalars::date::{DatePolicy, ZoneResolver};
+use crate::definitions::{datatypes::Datatype, resources::DeclarationId, scalars::Builtin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{borrow::Borrow, collections::BTreeMap};
@@ -266,11 +267,35 @@ pub trait ConversionProvider {
     fn format(&self, value: &Value) -> Result<String, String>;
     fn validate(&self, value: &Value) -> Result<(), String>;
     fn default_value(&self) -> Result<Option<Value>, String>;
+    /// Declare which native scalar types this provider can receive.
+    /// Consumers can check assignment compatibility without supplying a value.
+    fn supports_scalar_conversion(&self, _source: Builtin) -> bool {
+        false
+    }
+    /// Convert an already constructed native scalar to this provider's payload.
+    /// The registry checks the source value and validates the resulting payload.
+    fn convert_scalar_observed(
+        &self,
+        _source: Builtin,
+        _value: &Value,
+        _context: &InvocationContext<'_>,
+    ) -> Result<Value, String> {
+        Err("Provider does not accept native scalar conversion".into())
+    }
     fn validate_observed(&self, value: &Value, _context: &InvocationContext) -> Result<(), String> {
         self.validate(value)
     }
     fn parse_observed(&self, text: &str, _context: &InvocationContext) -> Result<Value, String> {
         self.parse(text)
+    }
+    /// Resolve an optional name. Providers that support absence can return
+    /// `None` without suppressing invocation, validation, or observer errors.
+    fn lookup_observed(
+        &self,
+        text: &str,
+        context: &InvocationContext,
+    ) -> Result<Option<Value>, String> {
+        self.parse_observed(text, context).map(Some)
     }
     fn format_observed(
         &self,
@@ -333,11 +358,27 @@ struct Registration<'a> {
 #[derive(Clone, Default)]
 pub struct ConversionRegistry<'a> {
     observation: InvocationContext<'a>,
+    date_policy: Option<(DatePolicy, &'a dyn ZoneResolver)>,
     constructors: ConstructorRegistry<'a>,
     constructor_dependencies: BTreeMap<DeclarationId, ConstructorContract>,
     applied: AppliedConversionRegistry<'a>,
     compilation_dependencies: std::collections::BTreeSet<DeclarationId>,
     providers: BTreeMap<DeclarationId, Registration<'a>>,
+}
+
+/// Convert a built-in lexical value using the date policy, when installed.
+pub fn parse_builtin(
+    codec: Builtin,
+    text: &str,
+    conversions: Option<&ConversionRegistry<'_>>,
+) -> Result<Value, String> {
+    if codec == Builtin::EDate
+        && let Some((policy, zones)) = conversions.and_then(|registry| registry.date_policy)
+    {
+        return serde_json::to_value(policy.parse(text, zones)?.value)
+            .map_err(|error| error.to_string());
+    }
+    codec.parse(text)
 }
 /// Counts encoded owned registration metadata before an observed registry clone.
 /// Provider implementations and the observation context are borrowed/shared, not copied.
@@ -370,6 +411,12 @@ impl std::io::Write for ObservationCopyBudget {
     }
 }
 impl<'a> ConversionRegistry<'a> {
+    /// Select date parsing and zone resolution for calls using this registry.
+    pub fn with_date_policy(mut self, policy: DatePolicy, zones: &'a dyn ZoneResolver) -> Self {
+        self.date_policy = Some((policy, zones));
+        self
+    }
+
     pub fn observation_copy_bytes(
         &self,
         max: usize,
@@ -576,6 +623,74 @@ impl<'a> ConversionRegistry<'a> {
     }
     pub fn parse_datatype(&self, datatype: &Datatype, text: &str) -> Result<Value, String> {
         let result = self.parse_datatype_unreported(datatype, text);
+        self.observation.complete_result(result)
+    }
+    /// Check whether the selected provider for this exact datatype accepts the
+    /// source scalar type. This does not parse or convert a sample value.
+    pub fn supports_scalar_conversion(
+        &self,
+        datatype: &Datatype,
+        source: Builtin,
+    ) -> Result<bool, String> {
+        let result = (|| {
+            if datatype.application().is_some() || !datatype.parameters().is_empty() {
+                return Ok(false);
+            }
+            let contract = self.require_unreported(datatype)?;
+            let provider = self.provider(datatype.declaration())?;
+            self.observation.invoke(&contract.provider)?;
+            let supported = provider.supports_scalar_conversion(source);
+            self.provider(datatype.declaration())?;
+            Ok(supported)
+        })();
+        self.observation.complete_result(result)
+    }
+    /// Bind a present, typed scalar to an explicitly registered plain datatype.
+    /// This conversion does not interpret the source as destination lexical text.
+    pub fn convert_scalar(
+        &self,
+        datatype: &Datatype,
+        source: Builtin,
+        value: &Value,
+    ) -> Result<ConvertedValue, String> {
+        let result = (|| {
+            if datatype.application().is_some() || !datatype.parameters().is_empty() {
+                return Err("Scalar conversion requires a plain datatype".into());
+            }
+            self.require_unreported(datatype)?;
+            if value.is_null() {
+                return Err("Null is absence, not a present scalar".into());
+            }
+            source.validate(value)?;
+            let declaration = datatype.declaration();
+            let provider = self.provider(declaration)?;
+            self.observation.invoke(&provider.contract().provider)?;
+            let payload = provider.convert_scalar_observed(source, value, &self.observation)?;
+            self.provider(declaration)?;
+            let converted = self.wrap(provider, payload)?;
+            self.provider(declaration)?;
+            Ok(converted)
+        })();
+        self.observation.complete_result(result)
+    }
+    pub(crate) fn lookup_datatype(&self, datatype: &Datatype, text: &str) -> Result<Value, String> {
+        let result = (|| {
+            if datatype.application().is_some() {
+                return Err("Optional lookup requires a non-applied datatype".into());
+            }
+            self.require_unreported(datatype)?;
+            let provider = self.provider(datatype.declaration())?;
+            if !provider.contract().serializable {
+                return Err("Datatype is not serializable".into());
+            }
+            self.observation.invoke(&provider.contract().provider)?;
+            let value = provider
+                .lookup_observed(text, &self.observation)?
+                .map(|value| self.wrap(provider, value))
+                .transpose()?;
+            self.provider(datatype.declaration())?;
+            serde_json::to_value(value).map_err(|error| error.to_string())
+        })();
         self.observation.complete_result(result)
     }
     /// Format a JSON value against its destination declaration/application,
@@ -787,6 +902,17 @@ impl<'a> ConversionRegistry<'a> {
                 Err("Conversion providers disagree on classifier relation".into())
             }
             _ => Ok(None),
+        }
+    }
+
+    pub(super) fn has_provider(&self, declaration: &DeclarationId) -> bool {
+        self.providers.contains_key(declaration)
+    }
+
+    pub(super) fn contains_datatype(&self, datatype: &Datatype) -> bool {
+        match datatype.application() {
+            Some(application) => self.applied.contains_application(application),
+            None => self.providers.contains_key(datatype.declaration()),
         }
     }
 

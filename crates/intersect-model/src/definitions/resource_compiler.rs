@@ -13,7 +13,8 @@ use crate::definitions::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Ecore may be inspected or migrated, but cannot enter executable schema APIs.
+/// Authored executable structure uses Rcore; the pinned Ecore library can
+/// supply exact standard declarations to that structure.
 pub(crate) fn require_canonical_sources(bundle: &DefinitionBundle) -> Result<(), ImportError> {
     let mut preparation = CanonicalSourcePreparation::default();
     while !preparation.advance(bundle)? {}
@@ -31,7 +32,7 @@ impl CanonicalSourcePreparation {
         let Some(source) = bundle.sources.get(self.index) else {
             return Ok(true);
         };
-        if source.kind == SourceKind::Ecore {
+        if source.kind == SourceKind::Ecore && !super::is_pinned_standard_ecore(source) {
             return Err(ImportError::new(
                 ErrorKind::Unsupported,
                 &crate::definitions::bundle::SourceSpan {
@@ -307,6 +308,7 @@ pub(super) fn compile_context_with_package_imports(
         limits,
         package_imports,
         false,
+        super::UnconvertedDatatypes::Strict,
     )
     .map(|(schema, _)| schema)
 }
@@ -321,6 +323,7 @@ pub(super) fn compile_context_with_completed_inputs(
     limits: crate::definitions::ecore::ParseLimits,
     package_imports: Option<DeclarationSelection<'_>>,
     capture_inputs: bool,
+    retain_unconverted_datatypes: super::UnconvertedDatatypes,
 ) -> Result<(Schema, Option<super::CompletedLoweredInputs>), ImportError> {
     let entry_span = observation.span(entry_source, 0, 0)?;
     let error = |message| ImportError::new(ErrorKind::InvalidDefinition, &entry_span, message);
@@ -474,8 +477,14 @@ pub(super) fn compile_context_with_completed_inputs(
                     let mut node = node;
                     node.attrs.remove("xmi:id");
                     let datatype = lower_datatype_observed(&node, Some(observation))?;
-                    super::require_datatype_binding(&datatype, conversions)
-                        .map_err(|message| node.unsupported(message))?;
+                    if !super::can_retain_opaque_declaration(
+                        &datatype,
+                        conversions,
+                        retain_unconverted_datatypes,
+                    ) {
+                        super::require_datatype_binding(&datatype, conversions)
+                            .map_err(|message| node.unsupported(message))?;
+                    }
                     observation.work(key.len().div_ceil(256).max(1), source)?;
                     observation.string(key.len(), source)?;
                     observation.reserve(128, source)?;
@@ -726,6 +735,7 @@ pub(super) fn compile_context_with_completed_inputs(
         observation,
     )?;
     let policy = SchemaLoweringPolicy {
+        retain_unconverted_datatypes,
         validate_projected_operations: true,
         move_feature_declarations: false,
         constructor_contracts: vec![],

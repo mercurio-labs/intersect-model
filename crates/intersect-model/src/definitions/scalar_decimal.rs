@@ -99,3 +99,25 @@ pub(super) fn format(value: &Value) -> Result<String, String> {
     }
     Ok(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+    use serde_json::json;
+
+    #[test]
+    fn java_17_checks_exponent_and_scale_independently() {
+        assert_eq!(
+            parse("0e-2147483647").unwrap(),
+            json!({"kind": "decimal", "coefficient": "0", "scale": i32::MAX})
+        );
+        for text in [
+            "123e+2147483648",
+            "1.0e2147483649",
+            "0e-2147483648",
+            "1.0e-2147483647",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+}

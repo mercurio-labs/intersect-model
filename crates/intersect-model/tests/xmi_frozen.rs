@@ -218,10 +218,8 @@ fn a_redefined_attribute_value_is_written_as_the_redefining_attribute() -> Resul
             element.values.get("tag").cloned(),
         ))
     };
-    assert_eq!(
-        t1(&model)?,
-        (Some("L".into()), Some(serde_json::Value::Null))
-    );
+    // Writing through the inherited name selects the redefining storage slot.
+    assert_eq!(t1(&model)?, (None, Some("L".into())));
     let resources = XmiFormat.encode_frozen(&model, Some(&selected))?;
     let xmi = text(&resources, USER)?;
     assert!(xmi.contains(" tag=\"L\""), "{xmi}");

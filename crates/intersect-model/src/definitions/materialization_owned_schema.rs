@@ -39,7 +39,15 @@ impl<'bundle> OwnedSchemaPreparation<'bundle> {
         resources: ResourceSet,
         operation: &crate::definitions::conversion::InvocationContext<'_>,
     ) -> Result<Self, crate::definitions::ecore::ObservedImportError> {
-        Self::begin_with_operation_cache(bundle, requested, conversions, resources, None, operation)
+        Self::begin_with_operation_cache(
+            bundle,
+            requested,
+            conversions,
+            resources,
+            None,
+            false,
+            operation,
+        )
     }
     /// `begin`, sharing resolved runtime operation sets through `operations`
     /// (one model-type context's cache over these exact `resources`).
@@ -49,6 +57,7 @@ impl<'bundle> OwnedSchemaPreparation<'bundle> {
         conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
         resources: ResourceSet,
         operations: Option<crate::definitions::generic_resolution::RuntimeOperationCache>,
+        retain_unconverted_datatypes: bool,
         operation: &crate::definitions::conversion::InvocationContext<'_>,
     ) -> Result<Self, crate::definitions::ecore::ObservedImportError> {
         operation
@@ -78,6 +87,11 @@ impl<'bundle> OwnedSchemaPreparation<'bundle> {
         let holder = observation.finish(Holder::try_new(Owner { bundle, resolver }, |owner| {
             let mut state =
                 new_materialization_context(owner.bundle, &owner.resolver, &observation)?;
+            state.retain_unconverted_datatypes = if retain_unconverted_datatypes {
+                super::super::UnconvertedDatatypes::TransientAndOperations
+            } else {
+                super::super::UnconvertedDatatypes::Strict
+            };
             let preparation =
                 PreparedMaterialization::begin(&mut state, inventory, requested, &fallback)?;
             Ok::<_, ImportError>(Cursor {

@@ -43,6 +43,34 @@ fn fixture(text: &str) -> Result<(DefinitionBundle, VerifiedGetter, Schema), Str
         .map_err(|e| format!("{e:?}"))?;
     Ok((bundle, getter, schema))
 }
+#[test]
+fn getter_metadata_uses_the_callers_source_limit() -> Result<(), String> {
+    use crate::definitions::ecore::ParseLimits;
+
+    let default = ParseLimits::default();
+    let text = format!("{SOURCE}{}", " ".repeat(default.source_bytes + 1));
+    let source = DefinitionSource::new("memory:large-getter.rcore", SourceKind::Rcore, &text);
+    let entry = source.id.clone();
+    let bundle = DefinitionBundle {
+        version: 1,
+        sources: vec![source],
+        namespaces: vec![],
+    };
+    let limits = Limits::default();
+    assert!(compile_getter(&bundle, &entry, 1, &limits, default).is_err());
+    compile_getter(
+        &bundle,
+        &entry,
+        1,
+        &limits,
+        ParseLimits {
+            source_bytes: text.len(),
+        },
+    )
+    .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
+
 struct Read<'a> {
     schema: &'a Schema,
     input: Value,

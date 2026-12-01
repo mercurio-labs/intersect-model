@@ -104,11 +104,10 @@ fn compile_structure_context(
     if entry.kind != SourceKind::Rcore {
         return Err(failure("Expected an authored Rcore source".into()));
     }
-    if let Some(imported) = bundle
-        .sources
-        .iter()
-        .find(|source| source.kind == SourceKind::Ecore)
-    {
+    if let Some(imported) = bundle.sources.iter().find(|source| {
+        source.kind == SourceKind::Ecore
+            && !crate::definitions::compiler::is_pinned_standard_ecore(source)
+    }) {
         return Err(vec![SyntaxDiagnostic {
             span: SourceSpan {
                 source: imported.id.clone(),

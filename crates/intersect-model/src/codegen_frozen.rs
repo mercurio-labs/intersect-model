@@ -333,6 +333,11 @@ fn multiplicity_type(rust_type: String, lower: usize, upper: i32) -> String {
 fn operation_type(element: &TypedElement) -> GenerationResult<String> {
     let rust_type = match &element.target {
         None => return Ok("()".into()),
+        Some(TypeTarget::Class(name))
+            if name == crate::definitions::schema::EOBJECT_REFERENCE_TOP =>
+        {
+            return Err("Frozen operation bindings require a concrete reference type".into());
+        }
         Some(TypeTarget::Class(name)) => format!("{name}<'m>"),
         Some(TypeTarget::Enumeration(name)) => name.clone(),
         Some(TypeTarget::Builtin(name)) => scalar_type(name)?.to_owned(),

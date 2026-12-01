@@ -2074,6 +2074,7 @@ fn resolve_selected_feature<'a>(
 enum Stage {
     Ancestry,
     Header,
+    ReferencePolicy,
     Order,
     Declarations,
     OrderClear,
@@ -2253,12 +2254,40 @@ impl EffectiveFeaturePreparation {
                     self.stage = Stage::Header;
                 }
             }
-            Stage::Header => {
+            Stage::Header | Stage::ReferencePolicy => {
                 let Some(owner) = self.owners.get(self.owner) else {
                     self.stage = Stage::NamesClear;
                     return Ok(false);
                 };
                 let class = schema.classes.get(owner).ok_or("Missing class")?;
+                let next_policy = if matches!(self.stage, Stage::ReferencePolicy) {
+                    let last = self
+                        .declaration
+                        .as_deref()
+                        .ok_or("Missing reference policy cursor")?;
+                    class
+                        .non_resolving_references
+                        .range::<str, _>((Excluded(last), Unbounded))
+                        .next()
+                } else {
+                    class.non_resolving_references.iter().next()
+                };
+                if let Some(name) = next_policy {
+                    observation.work(1)?;
+                    if !class
+                        .features
+                        .get(name)
+                        .is_some_and(|feature| feature.reference && !feature.containment)
+                    {
+                        return Err(
+                            format!("Invalid proxy resolution policy for {owner}.{name}").into(),
+                        );
+                    }
+                    reserve(observation, 0, &[name])?;
+                    self.declaration = Some(name.clone());
+                    self.stage = Stage::ReferencePolicy;
+                    return Ok(false);
+                }
                 if S::REUSE_OWNER_INVENTORY
                     && let Some(cache) = self.input_cache.as_ref()
                     && sources.owner_inventory_complete(schema, cache, owner, observation)?

@@ -130,14 +130,15 @@ and the [model crate guide](crates/intersect-model/README.md).
 | Concept | EMF | Intersect Model |
 | --- | --- | --- |
 | Metamodel | Ecore | DynamicSchema or authored Rcore; explicit Ecore migration |
-| Model access | Generated Java and reflective APIs | Rust handles, checked reflection and generated bindings |
+| Object identity | `EObject` | Store-scoped `ObjectHandle` with `DynamicModel`, or a borrowed `frozen::Obj` for reads |
+| Reflective access | `eClass`, `eGet`, `eSet` | Class and feature handles with runtime checks and explicit edit sessions |
+| Typed access | Generated Java getters and setters | Generated Rust getters and setters for supported schemas, plus read-only bindings for the pinned SysML metamodel |
 | Model services | References, containment, validation and persistence | Shared structural services, transactions and explicit providers |
 | Interchange | XMI persistence | Optional, bounded XMI support; separate native snapshots |
 | Tool integration | Java/Eclipse tooling, including EMF.Edit | Native Rust and WASM consumers; browser tools live in Examples |
 
-This is conceptual alignment, not Java API or file-format compatibility with every
-EMF extension. See the [EMF project](https://eclipse.dev/emf/) and our
-[support boundaries](docs/model-guide.md).
+See [EMF and Intersect Model](docs/emf-comparison.md) for examples of reflective
+and typed access, along with the limits of each API.
 
 ## Runnable browser example
 

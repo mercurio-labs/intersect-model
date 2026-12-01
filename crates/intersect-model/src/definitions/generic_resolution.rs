@@ -1608,6 +1608,106 @@ impl Resolver {
         Ok(checked.raw_type)
     }
 
+    /// Evaluate the reflective default of an exact, retained Ecore feature.
+    /// The result uses the resolved classifier's native value representation.
+    pub fn structural_feature_default(
+        &self,
+        feature: &DeclarationId,
+        conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    ) -> Result<serde_json::Value, ImportError> {
+        let node = self.node(feature)?;
+        let owner = parent(feature)?;
+        if !named(node, "eStructuralFeatures")
+            || !matches!(kind(node)?, "EAttribute" | "EReference")
+            || self.classifier(&owner)? != TargetKind::Class
+        {
+            return Err(error(
+                &node.opening,
+                "Default requires an Ecore structural feature",
+            ));
+        }
+        let upper = attr(node, "upperBound")
+            .map_or(Ok(1), str::parse::<i32>)
+            .map_err(|_| error(&node.opening, "Invalid Ecore upperBound"))?;
+        if node
+            .children
+            .iter()
+            .any(|child| named(child, "defaultValueLiteral"))
+        {
+            return Err(ImportError::new(
+                ErrorKind::Unsupported,
+                &node.opening,
+                "Child encoding of defaultValueLiteral is unsupported",
+            ));
+        }
+        let literal = attr(node, "defaultValueLiteral");
+        let signatures = self.check_legacy(feature)?;
+        let target = match signatures.first().map(|row| row.raw_types.as_slice()) {
+            None | Some([]) => None,
+            Some([target]) => Some(target),
+            Some(_) => return Err(error(&node.opening, "Feature eType needs one classifier")),
+        };
+        self.project_classifier_default(target, upper, literal, conversions, |_, value| Ok(value))
+    }
+
+    /// Project a default while the exact classifier and its native value are
+    /// both available. Callers can preserve the storage value or encode it.
+    pub(crate) fn project_classifier_default(
+        &self,
+        target: Option<&DeclarationId>,
+        upper: i32,
+        literal: Option<&str>,
+        conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+        project: impl FnOnce(
+            crate::definitions::ecore::FeatureDefaultType<'_>,
+            serde_json::Value,
+        ) -> Result<serde_json::Value, String>,
+    ) -> Result<serde_json::Value, ImportError> {
+        self.project_classifier_type(target, |datatype| {
+            crate::definitions::ecore::feature_default_value(datatype, upper, literal, conversions)
+                .and_then(|value| project(datatype, value))
+        })
+    }
+
+    pub(crate) fn project_classifier_type(
+        &self,
+        target: Option<&DeclarationId>,
+        project: impl FnOnce(
+            crate::definitions::ecore::FeatureDefaultType<'_>,
+        ) -> Result<serde_json::Value, String>,
+    ) -> Result<serde_json::Value, ImportError> {
+        use crate::definitions::{
+            compiler::{import_enum_resources, import_resolved_datatype},
+            ecore::FeatureDefaultType,
+            scalars::Builtin,
+        };
+
+        let Some(target) = target else {
+            return Ok(serde_json::Value::Null);
+        };
+        let node = self.node(target)?;
+        let compute = |datatype| project(datatype).map_err(|message| error(&node.opening, message));
+        match self.classifier(target)? {
+            TargetKind::Class => compute(FeatureDefaultType::NoDatatype),
+            TargetKind::Enumeration => {
+                let enumeration = import_enum_resources(self.resources(target), target)?;
+                compute(FeatureDefaultType::Enumeration(&enumeration))
+            }
+            TargetKind::Datatype => {
+                if target.source == self.standard_id
+                    && let Some(codec) = attr(node, "name").and_then(Builtin::named)
+                {
+                    return compute(FeatureDefaultType::Builtin(codec));
+                }
+                let datatype = import_resolved_datatype(self, target)?;
+                compute(FeatureDefaultType::Datatype(&datatype))
+            }
+            TargetKind::Parameter => {
+                Err(error(&node.opening, "Feature needs an erased classifier"))
+            }
+        }
+    }
+
     /// Reparse retained source before checking; deserialized ASTs are not trusted as proof.
     pub fn resolve_type(&self, id: &DeclarationId) -> Result<ResolvedType, ImportError> {
         self.resolve_type_context(

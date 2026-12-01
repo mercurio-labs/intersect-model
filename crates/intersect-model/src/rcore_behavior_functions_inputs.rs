@@ -23,6 +23,27 @@ pub(super) trait InputFamily: Sized {
     fn source_scope(_: &Self::Domains) -> bool {
         false
     }
+    fn direct_unresolved(
+        _: &State<'_, '_, '_, Self>,
+        _: super::values::Id,
+        _: &SourceSpan,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    fn direct_resource(
+        _: &State<'_, '_, '_, Self>,
+        _: super::values::Id,
+        _: &SourceSpan,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn borrowed_datatype<'a>(
+        _: &'a Self::Domains,
+        _: &DeclarationId,
+        _: &InvocationContext<'_>,
+    ) -> std::result::Result<Option<&'a crate::definitions::datatypes::Datatype>, String> {
+        Ok(None)
+    }
     fn direct_ownership(
         _: &State<'_, '_, '_, Self>,
         _: &str,
@@ -233,6 +254,27 @@ pub(crate) trait BorrowedInputAuthority {
     fn source_scope(&self) -> bool {
         false
     }
+    fn direct_unresolved(
+        &self,
+        _: &str,
+        _: &InvocationContext<'_>,
+    ) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+    fn direct_resource(
+        &self,
+        _: &str,
+        _: &InvocationContext<'_>,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn datatype(
+        &self,
+        _: &DeclarationId,
+        _: &InvocationContext<'_>,
+    ) -> std::result::Result<Option<&crate::definitions::datatypes::Datatype>, String> {
+        Ok(None)
+    }
     fn direct_ownership(
         &self,
         _: &str,
@@ -322,6 +364,44 @@ impl<'input> InputFamily for ScopedModelInputs<'input> {
     type Pending = BorrowedPending<'input>;
     fn source_scope(domains: &Self::Domains) -> bool {
         domains.inputs.source_scope()
+    }
+    fn direct_unresolved(
+        state: &State<'_, '_, '_, Self>,
+        receiver: super::values::Id,
+        span: &SourceSpan,
+    ) -> Result<bool> {
+        let (_, object) = borrowed_stored(state, receiver, span)?;
+        let observation = state.invocation_observation(Some(span))?;
+        state
+            .data
+            .domains
+            .inputs
+            .direct_unresolved(object, &observation)
+            .map_err(|error| state.provider_error(error, Some(span)))
+    }
+    fn direct_resource(
+        state: &State<'_, '_, '_, Self>,
+        receiver: super::values::Id,
+        span: &SourceSpan,
+    ) -> Result<Option<String>> {
+        if !state.data.domains.inputs.source_scope() {
+            return Ok(None);
+        }
+        let (_, object) = borrowed_stored(state, receiver, span)?;
+        let observation = state.invocation_observation(Some(span))?;
+        state
+            .data
+            .domains
+            .inputs
+            .direct_resource(object, &observation)
+            .map_err(|error| state.provider_error(error, Some(span)))
+    }
+    fn borrowed_datatype<'a>(
+        domains: &'a Self::Domains,
+        declaration: &DeclarationId,
+        observation: &InvocationContext<'_>,
+    ) -> std::result::Result<Option<&'a crate::definitions::datatypes::Datatype>, String> {
+        domains.inputs.datatype(declaration, observation)
     }
     fn direct_ownership(
         state: &State<'_, '_, '_, Self>,

@@ -159,6 +159,59 @@ fn implicit_bindings_add_constructed_objects() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn frozen_completion_reports_a_derived_implicit_binding() -> Result<(), String> {
+    let source = SOURCE.replace(
+        "ref members: Member [0,*] containment;",
+        "ref members: Member [0,*] containment derived;",
+    );
+    let bundle = bundle("memory:frozen-derived-implicit.rcore", &source);
+    let entry = &bundle.sources[0].id;
+    let schema = compile_structure_bundle(&bundle, entry, "urn:frozen-implicit").map_err(err)?;
+    let declarations: Vec<_> = source_implicit_bindings(&bundle.sources[0], ParseLimits::default())
+        .map_err(err)?
+        .iter()
+        .map(|binding| (binding.declaration, BindingKind::Implicit))
+        .collect();
+    let bindings = compile_binding_kinds_with_source_limits(
+        &bundle,
+        entry,
+        &declarations,
+        &Limits::default(),
+        ParseLimits::default(),
+    )
+    .map_err(err)?;
+    let metamodel = Arc::new(Metamodel::freeze(&schema).map_err(err)?);
+    let implicits = RcoreScopes::new(&metamodel, &bundle, &bindings).map_err(err)?;
+    let mut store = FrozenStore::new(metamodel);
+    storage::atomic(&mut store, |store| {
+        storage::bind_schema(store, &schema)?;
+        store.create_element(
+            &schema,
+            "owner",
+            &class_key(&schema, "Special")?,
+            "memory:r",
+            0,
+            5,
+        )
+    })?;
+    let linked = store
+        .into_builder()
+        .map_err(err)?
+        .link(&ById)
+        .map_err(err)?;
+    match linked.complete_implicit(&implicits) {
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("Cannot complete implicit objects for derived containment Node.members"),
+            "{error}"
+        ),
+        Ok(_) => panic!("Derived containment binding was silently skipped"),
+    }
+    Ok(())
+}
+
 /// A default may not construct: `new` belongs to implicit bindings.
 #[test]
 fn defaults_refuse_constructing_functions() -> Result<(), String> {

@@ -2703,7 +2703,7 @@ const _: () = {
         size_of::<EvaluationSession<'static>>()
             + size_of::<(BorrowedSources<'static>, SessionState<'static>)>()
             + COPY
-            <= 712
+            <= 728
     );
     assert!(
         size_of::<EvaluationSession<'static>>()

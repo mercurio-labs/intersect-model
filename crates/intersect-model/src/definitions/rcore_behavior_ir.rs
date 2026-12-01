@@ -313,11 +313,10 @@ impl MetadataBudget {
             charge(&mut self.bytes, namespace.namespace.len())?;
             self.source(&namespace.source)?;
         }
-        if let Some(source) = bundle
-            .sources
-            .iter()
-            .find(|source| source.kind == crate::definitions::bundle::SourceKind::Ecore)
-        {
+        if let Some(source) = bundle.sources.iter().find(|source| {
+            source.kind == crate::definitions::bundle::SourceKind::Ecore
+                && !crate::definitions::compiler::is_pinned_standard_ecore(source)
+        }) {
             return Err(IrError {
                 kind: IrErrorKind::Unsupported,
                 message: "Ecore sources are migration inputs; migrate the complete bundle before compiling or verifying behavior".into(),

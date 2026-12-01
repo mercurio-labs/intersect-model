@@ -40,7 +40,14 @@ fn audit(model: &Model, schema: &Schema, reuse: bool) -> StorageResult<()> {
     let mut pending = StructuralPreparation::new(true, false);
     pending.synchronous = true;
     let mut completed = CompletedReferences::default();
-    while !pending.advance_cached(&view, schema, None, None, reuse.then_some(&mut completed))? {}
+    while !pending.advance_cached(
+        &view,
+        schema,
+        None,
+        None,
+        &mut NoConstructionShapes,
+        reuse.then_some(&mut completed),
+    )? {}
     pending.finish().map(|_| ())
 }
 

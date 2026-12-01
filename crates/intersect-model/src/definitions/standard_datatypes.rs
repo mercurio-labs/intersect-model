@@ -8,6 +8,46 @@ use crate::definitions::{
 };
 use std::collections::BTreeMap;
 
+pub(crate) const CLASS_DESCRIPTOR_TARGET: &str = "__standard_EJavaClass";
+
+pub(crate) fn class_descriptor_datatype() -> Result<&'static Datatype, String> {
+    static DATATYPE: std::sync::OnceLock<Result<Datatype, String>> = std::sync::OnceLock::new();
+    DATATYPE
+        .get_or_init(|| standard_datatype("EJavaClass"))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// The unbounded class descriptor can retain the provider's exact nominal
+/// value independently of the type argument. Other generic applications keep
+/// their ordinary runtime domains.
+pub(crate) fn erased_class_descriptor(
+    expression: &crate::definitions::generic_types::Type,
+) -> Result<Option<&'static Datatype>, String> {
+    use crate::definitions::generic_types::Type;
+    let Type::Classifier {
+        declaration,
+        arguments,
+        raw: false,
+    } = expression
+    else {
+        return Ok(None);
+    };
+    if &declaration.source != standard_datatype_source_id()
+        || !matches!(
+            arguments.as_slice(),
+            [Type::Wildcard {
+                upper: None,
+                lower: None
+            }]
+        )
+    {
+        return Ok(None);
+    }
+    let datatype = class_descriptor_datatype()?;
+    Ok((datatype.declaration() == declaration).then_some(datatype))
+}
+
 /// The pinned standard source, built (and its content digest computed) once
 /// per process; every caller receives the same immutable source.
 fn installed_standard_datatype_source() -> &'static DefinitionSource {
@@ -32,6 +72,14 @@ pub fn standard_datatype_source() -> DefinitionSource {
 pub fn standard_datatype_source_id() -> &'static SourceId {
     &installed_standard_datatype_source().id
 }
+
+pub(crate) fn is_pinned_standard_ecore(source: &DefinitionSource) -> bool {
+    source.kind == SourceKind::Ecore
+        && source.id.uri == crate::definitions::ecore::ECORE
+        && source.dependencies.is_empty()
+        && source.id == *standard_datatype_source_id()
+}
+
 pub(crate) fn standard_datatype_source_observed(
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
 ) -> Result<DefinitionSource, ImportError> {

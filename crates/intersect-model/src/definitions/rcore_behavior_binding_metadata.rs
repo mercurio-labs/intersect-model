@@ -363,23 +363,35 @@ impl std::fmt::Display for MetadataDriverError {
         }
     }
 }
-// Source-dependent queries retain no observer or executable registry lease.
+// Source-dependent queries borrow any conversion registry in the driver, never
+// in the pure AST future or its query replies.
 // Model-feature sources keep the original independent default source policy.
 pub(super) struct MetadataDriver<'a> {
     bundle: &'a DefinitionBundle,
+    conversions: Option<&'a crate::definitions::conversion::ConversionRegistry<'a>>,
     resources: ResourceSet,
     limits: ParseLimits,
     pending: Option<PendingQuery<'a>>,
     failure: Option<MetadataDriverError>,
 }
 impl<'a> MetadataDriver<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         bundle: &'a DefinitionBundle,
         resources: ResourceSet,
         limits: ParseLimits,
     ) -> Self {
+        Self::with_conversions(bundle, resources, limits, None)
+    }
+    pub(super) fn with_conversions(
+        bundle: &'a DefinitionBundle,
+        resources: ResourceSet,
+        limits: ParseLimits,
+        conversions: Option<&'a crate::definitions::conversion::ConversionRegistry<'a>>,
+    ) -> Self {
         Self {
             bundle,
+            conversions,
             resources,
             limits,
             pending: None,
@@ -478,10 +490,12 @@ impl<'a> MetadataDriver<'a> {
                 }
             }
             MetadataQuery::ModelFeature { expression, name } => {
-                match super::super::model_types::ModelFeaturePreparation::begin(
+                match super::super::model_types::ModelFeaturePreparation::begin_with_conversions(
                     self.bundle,
                     expression,
                     name,
+                    self.conversions,
+                    self.limits,
                     context,
                 ) {
                     Ok(preparation) => {

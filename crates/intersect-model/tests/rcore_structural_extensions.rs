@@ -24,6 +24,218 @@ fn bundle(source: &DefinitionSource) -> DefinitionBundle {
 }
 
 #[test]
+fn source_getter_preserves_conversions_across_metadata_and_execution() {
+    use intersect_model::{
+        api::BasicModel,
+        core::query::QueryBudget,
+        definitions::{
+            compiler::{standard_datatype, standard_datatype_source},
+            conversion::{ConversionContract, ConversionRegistry, ProviderId},
+            declarations::DeclarationCollection,
+            ecore::ParseLimits,
+            generic_types::RuntimeType,
+            model_definition::{
+                CompiledStructure, ModelDefinitionView, ModelPreparationMode, PhysicalInputCapture,
+                StructureSelection,
+            },
+            rcore_behavior::checking,
+            scalars::{Builtin, estring_from_utf16},
+        },
+        rcore_getters::RcoreGetters,
+    };
+
+    let standard = standard_datatype_source();
+    let mut structure = DefinitionSource::new(
+        "memory:/extensions.ecore",
+        SourceKind::Ecore,
+        r##"<ecore:EPackage xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" name="extensions" nsURI="urn:extensions">
+          <eClassifiers xsi:type="ecore:EDataType" name="Opaque" instanceClassName="example.Opaque">
+            <eTypeParameters name="T"/>
+          </eClassifiers>
+          <eClassifiers xsi:type="ecore:EClass" name="Entry">
+            <eStructuralFeatures xsi:type="ecore:EAttribute" name="payload"
+              eType="ecore:EDataType http://www.eclipse.org/emf/2002/Ecore#//EJavaObject"/>
+            <eStructuralFeatures xsi:type="ecore:EAttribute" name="payloadCopy" derived="true"
+              changeable="false" eType="ecore:EDataType http://www.eclipse.org/emf/2002/Ecore#//EJavaObject"/>
+            <eStructuralFeatures xsi:type="ecore:EAttribute" name="name"
+              eType="ecore:EDataType http://www.eclipse.org/emf/2002/Ecore#//EString"/>
+            <eStructuralFeatures xsi:type="ecore:EAttribute" name="label" derived="true" changeable="false"
+              eType="ecore:EDataType http://www.eclipse.org/emf/2002/Ecore#//EString"/>
+            <eOperations name="unused">
+              <eGenericType eClassifier="#//Opaque">
+                <eTypeArguments eClassifier="#//Entry"/>
+              </eGenericType>
+            </eOperations>
+          </eClassifiers>
+        </ecore:EPackage>"##,
+    );
+    structure.dependencies.push(standard.id.clone());
+    let mut behavior = DefinitionSource::new(
+        "memory:/extensions-behavior.rcore",
+        SourceKind::RcoreBehavior,
+        r#"rcore 1; package extensions.behavior version "1";
+        import model "urn:extensions" as m;
+        import model "http://www.eclipse.org/emf/2002/Ecore" as emf;
+        derive m.Entry.label(self) -> Option<String> = label(self);
+        fn label(entry:m.Entry) -> Option<String> = entry.name;
+        derive m.Entry.payloadCopy(self) -> Option<emf.EJavaObject> = payloadCopy(self);
+        fn payloadCopy(entry:m.Entry) -> Option<emf.EJavaObject> = entry.payload;"#,
+    );
+    behavior
+        .dependencies
+        .extend([structure.id.clone(), standard.id.clone()]);
+    let bundle = intersect_model::migration::migrate_ecore_bundle_with_limits(
+        DefinitionBundle {
+            version: 1,
+            sources: vec![structure.clone(), behavior, standard],
+            namespaces: vec![],
+        },
+        &[(structure.id, "memory:/extensions.rcore".into())].into(),
+        ParseLimits::default(),
+    )
+    .unwrap()
+    .converted
+    .unwrap();
+    let source = |uri| {
+        &bundle
+            .sources
+            .iter()
+            .find(|src| src.id.uri == uri)
+            .unwrap()
+            .id
+    };
+    let structure = source("memory:/extensions.rcore");
+    let behavior = source("memory:/extensions-behavior.rcore");
+    let registry = intersect_model::conversion::build_catalog_policies(
+        &bundle,
+        &[ConversionContract {
+            declarations: vec![],
+            members: vec![],
+            datatype: standard_datatype("EJavaObject")
+                .unwrap()
+                .declaration()
+                .clone(),
+            provider: ProviderId {
+                name: "ecore.java-object-scalar".into(),
+                version: "1".into(),
+            },
+            serializable: true,
+        }],
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert!(checking::check(&bundle, behavior).is_err());
+    checking::check_with_conversions(&bundle, behavior, &registry).unwrap();
+
+    let resources = ResourceSet::new(&bundle).unwrap();
+    let types = [RuntimeType::new(Type::Classifier {
+        declaration: resources.resolve(structure, "#//Entry").unwrap(),
+        arguments: vec![],
+        raw: false,
+    })
+    .unwrap()];
+    let compile_structure = || {
+        CompiledStructure::prepare(
+            StructureSelection {
+                bundle: &bundle,
+                entry: structure,
+                namespace: "urn:extensions",
+                materialized_types: &types,
+            },
+            DeclarationCollection::None,
+            PhysicalInputCapture::None,
+            Some(&registry),
+            ParseLimits::default(),
+        )
+        .unwrap()
+    };
+    let definition = compile_structure()
+        .check_behavior(behavior, Some(&registry), ParseLimits::default())
+        .unwrap()
+        .finish(
+            ParseLimits::default(),
+            true,
+            ModelPreparationMode::Strict,
+            &[],
+        )
+        .unwrap();
+    let getters = RcoreGetters::from_checked_structure_with_conversions(
+        ModelDefinitionView::new(definition.schema(), definition.semantics()),
+        compile_structure().into_checked(),
+        behavior,
+        Some(&registry),
+        &Default::default(),
+        Default::default(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    let mut model =
+        BasicModel::new_with_conversions(definition.schema().clone(), &registry).unwrap();
+    let class = definition.schema().language_class_key("Entry").unwrap();
+    model
+        .create_with_conversions("entry", class, "memory:/values", &registry)
+        .unwrap();
+    model
+        .set_with_conversions("entry", "name", serde_json::json!("catalog"), &registry)
+        .unwrap();
+    assert_eq!(
+        getters
+            .read_model(&model, "entry", "label", &mut QueryBudget::new(100_000))
+            .unwrap(),
+        serde_json::json!("catalog")
+    );
+    let read_copy = |model: &BasicModel| {
+        getters.read_model(
+            model,
+            "entry",
+            "payloadCopy",
+            &mut QueryBudget::new(100_000),
+        )
+    };
+    assert_eq!(read_copy(&model).unwrap(), serde_json::Value::Null);
+    let datatype = standard_datatype("EJavaObject").unwrap();
+    for source in [
+        Builtin::EString,
+        Builtin::EInt,
+        Builtin::ELong,
+        Builtin::EBoolean,
+    ] {
+        assert!(
+            registry
+                .supports_scalar_conversion(&datatype, source)
+                .unwrap()
+        );
+    }
+    assert!(
+        !registry
+            .supports_scalar_conversion(&datatype, Builtin::EDate)
+            .unwrap()
+    );
+    assert!(
+        ConversionRegistry::default()
+            .supports_scalar_conversion(&datatype, Builtin::EString)
+            .is_err()
+    );
+    let isolated = estring_from_utf16(&[u16::from(b'a'), 0xd800, u16::from(b'b')]);
+    let boxed = registry
+        .convert_scalar(&datatype, Builtin::EString, &isolated)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(boxed).unwrap()["value"],
+        "ACED000574000561EDA08062"
+    );
+    let payload = registry
+        .parse_datatype(&datatype, "ACED0005740005636F72652E")
+        .unwrap();
+    model
+        .set_with_conversions("entry", "payload", payload.clone(), &registry)
+        .unwrap();
+    assert_eq!(read_copy(&model).unwrap(), payload);
+}
+
+#[test]
 fn positional_links_export_readable_targets_and_relative_self_ids_resolve() {
     use intersect_model::definitions::{ecore_document, rcore::lower_structure};
     let source = DefinitionSource::new(
@@ -180,6 +392,401 @@ fn nested_packages_datatypes_annotations_and_void_signatures_are_native_declarat
             .len()
             >= 2
     );
+}
+
+#[test]
+fn generic_schema_retains_operation_datatypes_before_installing_codecs() {
+    use intersect_model::definitions::{
+        compiler::materialize_runtime_bundle, conversion::ConversionRegistry,
+        generic_types::RuntimeType,
+    };
+    let structure = r#"
+        datatype Handle instanceClass "host.Handle" nonserializable {}
+        datatype Cursor<T> instanceClass "host.Cursor" nonserializable {}
+        class Item {}
+        class Root { op cursor(handle: Handle [0,1]) -> Cursor<Item> [0,1]; }
+    "#;
+    let compile = |text, conversions: Option<&ConversionRegistry<'_>>| {
+        let source = source(text);
+        let bundle = bundle(&source);
+        let resources = ResourceSet::new(&bundle).unwrap();
+        let root = RuntimeType::new(Type::Classifier {
+            declaration: resources.resolve(&source.id, "#//Root").unwrap(),
+            arguments: vec![],
+            raw: false,
+        })
+        .unwrap();
+        materialize_runtime_bundle(&bundle, &source.id, "urn:extensions", &[root], conversions)
+    };
+    let schema = compile(structure, None).unwrap();
+    assert_eq!(
+        compile(structure, Some(&ConversionRegistry::default())).unwrap(),
+        schema
+    );
+    let class = schema.language_class_key("Root").unwrap();
+    let [operation] = schema.classes[class].operations.as_slice() else {
+        panic!("Expected the retained operation");
+    };
+    assert_eq!(
+        schema.operation_signature(operation).unwrap().name,
+        "cursor"
+    );
+    assert!(schema.resolved_operations(class).is_ok());
+    for target in [
+        operation.parameters[0].value.target.as_ref(),
+        operation.result.target.as_ref(),
+    ] {
+        assert!(schema.operation_parameter_type(target.unwrap()).is_err());
+    }
+    assert!(schema.conversion_contracts.is_empty());
+    assert!(schema.applied_conversion_contracts.is_empty());
+
+    let stored = structure.replace("class Root {", "class Root { attr value: Handle [0,1];");
+    assert!(
+        compile(&stored, None)
+            .unwrap_err()
+            .message
+            .contains("conversion registry required")
+    );
+}
+
+#[test]
+fn imported_transient_host_attribute_preserves_unset_values() {
+    use intersect_model::{
+        definitions::{compiler::materialize_runtime_bundle, generic_types::RuntimeType},
+        model::Model,
+    };
+    use serde_json::{Value, json};
+
+    let compile = |field: &str, datatype_flags: &str| {
+        let source = source(&format!(
+            r#"datatype Handle instanceClass "java.lang.Runnable" {datatype_flags} {{}}
+               class Root {{ {field} }}"#
+        ));
+        let bundle = bundle(&source);
+        let resources = ResourceSet::new(&bundle).unwrap();
+        let root = RuntimeType::new(Type::Classifier {
+            declaration: resources.resolve(&source.id, "#//Root").unwrap(),
+            arguments: vec![],
+            raw: false,
+        })
+        .unwrap();
+        materialize_runtime_bundle(&bundle, &source.id, "urn:extensions", &[root], None)
+    };
+    let schema = compile("attr handle: Handle [0,1] transient;", "nonserializable").unwrap();
+    let class = schema.language_class_key("Root").unwrap();
+    let field = &schema.classes[class].features["handle"];
+    assert!(field.transient);
+    assert_eq!(field.default, Value::Null);
+    assert!(schema.conversion_contracts.is_empty());
+    assert!(
+        schema
+            .require_runtime_attribute_conversion(class, field, None)
+            .is_err()
+    );
+    let mut model = Model::default();
+    let index = model
+        .create(&schema, "one", class, "memory:/one", 0, 1)
+        .unwrap();
+    model.validate(&schema).unwrap();
+    model.elements[index]
+        .values
+        .insert("handle".into(), json!("opaque"));
+    assert!(model.validate(&schema).is_err());
+    assert!(compile("attr handle: Handle [0,1];", "nonserializable").is_err());
+    assert!(compile("attr handle: Handle [1,1] transient;", "nonserializable").is_err());
+    assert!(compile("attr handle: Handle [0,1] transient;", "").is_err());
+}
+
+#[test]
+fn explicitly_prepared_optional_opaque_attribute_requires_conversion_only_for_values() {
+    use intersect_model::definitions::{
+        declarations::DeclarationCollection,
+        ecore::ParseLimits,
+        generic_types::RuntimeType,
+        model_definition::{CompiledStructure, PhysicalInputCapture, StructureSelection},
+    };
+    use intersect_model::model::Model;
+    use serde_json::{Value, json};
+
+    let source = source(
+        r#"datatype Handle instanceClass "host.Handle" nonserializable {}
+           class Root { attr handle: Handle [0,1]; attr handles: Handle [0,2] unsettable; }"#,
+    );
+    let bundle = bundle(&source);
+    let resources = ResourceSet::new(&bundle).unwrap();
+    let root = RuntimeType::new(Type::Classifier {
+        declaration: resources.resolve(&source.id, "#//Root").unwrap(),
+        arguments: vec![],
+        raw: false,
+    })
+    .unwrap();
+    let selection = |materialized_types| StructureSelection {
+        bundle: &bundle,
+        entry: &source.id,
+        namespace: "urn:extensions",
+        materialized_types,
+    };
+    for materialized_types in [&[][..], std::slice::from_ref(&root)] {
+        assert!(
+            CompiledStructure::prepare(
+                selection(materialized_types),
+                DeclarationCollection::None,
+                PhysicalInputCapture::None,
+                None,
+                ParseLimits::default(),
+            )
+            .is_err()
+        );
+        let prepared = CompiledStructure::prepare_with_deferred_opaque_attributes(
+            selection(materialized_types),
+            DeclarationCollection::None,
+            PhysicalInputCapture::None,
+            None,
+            ParseLimits::default(),
+        )
+        .unwrap();
+        let schema = prepared.schema();
+        let class = schema.language_class_key("Root").unwrap();
+        let field = schema.effective_feature(class, "handle").unwrap().feature;
+        assert!(!field.transient);
+        assert_eq!(field.default, Value::Null);
+        let list = schema.effective_feature(class, "handles").unwrap().feature;
+        assert_eq!(list.default, json!([]));
+        assert_eq!(list.upper, 2);
+        let mut model = Model::default();
+        let row = model
+            .create(schema, "one", class, "memory:/one", 0, 1)
+            .unwrap();
+        model.validate(schema).unwrap();
+        let mut with_member = model.clone();
+        let object = &mut with_member.elements[row];
+        object.values.insert("handles".into(), json!(["value"]));
+        object.assignment_state = Some(
+            object
+                .assignment_state
+                .as_ref()
+                .unwrap()
+                .with_assignment("handles", true)
+                .unwrap(),
+        );
+        assert!(with_member.validate(schema).is_err());
+        model.elements[row]
+            .values
+            .insert("handle".into(), json!("value"));
+        assert!(model.validate(schema).is_err());
+    }
+}
+
+#[test]
+fn explicitly_prepared_required_opaque_attributes_keep_lower_bounds() {
+    use intersect_model::definitions::{
+        declarations::DeclarationCollection,
+        ecore::ParseLimits,
+        generic_types::RuntimeType,
+        model_definition::{CompiledStructure, PhysicalInputCapture, StructureSelection},
+    };
+    use intersect_model::{core::storage, model::Model};
+    use serde_json::{Value, json};
+
+    for (class, multiplicity, default, present) in [
+        ("Scalar", "[1,1]", Value::Null, json!("value")),
+        ("Collection", "[1,2]", json!([]), json!(["value"])),
+    ] {
+        let source = source(&format!(
+            "datatype Handle instanceClass \"host.Handle\" nonserializable {{}}
+             class {class} {{ attr payload: Handle {multiplicity}; }}"
+        ));
+        let bundle = bundle(&source);
+        let resources = ResourceSet::new(&bundle).unwrap();
+        let runtime = RuntimeType::new(Type::Classifier {
+            declaration: resources
+                .resolve(&source.id, &format!("#//{class}"))
+                .unwrap(),
+            arguments: vec![],
+            raw: false,
+        })
+        .unwrap();
+        for materialized_types in [&[][..], std::slice::from_ref(&runtime)] {
+            let selection = StructureSelection {
+                bundle: &bundle,
+                entry: &source.id,
+                namespace: "urn:extensions",
+                materialized_types,
+            };
+            assert!(
+                CompiledStructure::prepare(
+                    selection,
+                    DeclarationCollection::None,
+                    PhysicalInputCapture::None,
+                    None,
+                    ParseLimits::default(),
+                )
+                .is_err()
+            );
+            let prepared = CompiledStructure::prepare_with_deferred_opaque_attributes(
+                selection,
+                DeclarationCollection::None,
+                PhysicalInputCapture::None,
+                None,
+                ParseLimits::default(),
+            )
+            .unwrap();
+            let schema = prepared.schema();
+            let key = schema.language_class_key(class).unwrap();
+            let field = schema.effective_feature(key, "payload").unwrap().feature;
+            assert_eq!(field.lower, 1);
+            assert_eq!(field.default, default);
+
+            let mut model = Model::default();
+            let row = model
+                .create(schema, "one", key, "memory:/one", 0, 1)
+                .unwrap();
+            storage::validate_draft(&storage::ModelView::new(&model).unwrap(), schema).unwrap();
+            assert_eq!(
+                model.validate(schema).unwrap_err(),
+                format!("Multiplicity violation: {key}.payload")
+            );
+            model.elements[row]
+                .values
+                .insert("payload".into(), present.clone());
+            let error = storage::validate_draft(&storage::ModelView::new(&model).unwrap(), schema)
+                .unwrap_err();
+            assert!(error.contains("conversion"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn deferred_serializable_opaque_collection_accepts_null_without_a_converter() {
+    use intersect_model::definitions::{
+        declarations::DeclarationCollection,
+        ecore::ParseLimits,
+        model_definition::{CompiledStructure, PhysicalInputCapture, StructureSelection},
+    };
+    use intersect_model::model::Model;
+    use serde_json::json;
+
+    let source = source(
+        r#"datatype Handle instanceClass "host.Handle" {}
+           class Root { attr handles: Handle [0,2] unsettable; }"#,
+    );
+    let bundle = bundle(&source);
+    let selection = StructureSelection {
+        bundle: &bundle,
+        entry: &source.id,
+        namespace: "urn:extensions",
+        materialized_types: &[],
+    };
+    assert!(
+        CompiledStructure::prepare(
+            selection,
+            DeclarationCollection::None,
+            PhysicalInputCapture::None,
+            None,
+            ParseLimits::default(),
+        )
+        .is_err()
+    );
+    let prepared = CompiledStructure::prepare_with_deferred_opaque_attributes(
+        selection,
+        DeclarationCollection::None,
+        PhysicalInputCapture::None,
+        None,
+        ParseLimits::default(),
+    )
+    .unwrap();
+    let schema = prepared.schema();
+    let field = schema.effective_feature("Root", "handles").unwrap().feature;
+    assert!(schema.datatypes[&field.target].serializable());
+    assert!(schema.conversion_contracts.is_empty());
+    let mut model = Model::default();
+    let row = model
+        .create(schema, "root", "Root", "memory:/root", 0, 1)
+        .unwrap();
+    model.validate(schema).unwrap();
+    let object = &mut model.elements[row];
+    object.assignment_state = Some(
+        object
+            .assignment_state
+            .as_ref()
+            .unwrap()
+            .with_assignment("handles", true)
+            .unwrap(),
+    );
+    object.values.insert("handles".into(), json!([null]));
+    model.validate(schema).unwrap();
+    assert!(model.is_set(schema, "root", "handles").unwrap());
+
+    model.elements[row]
+        .values
+        .insert("handles".into(), json!([null, null]));
+    assert!(model.validate(schema).is_err());
+    model.elements[row]
+        .values
+        .insert("handles".into(), json!([null, "value"]));
+    let error = model.validate(schema).unwrap_err();
+    assert!(error.contains("conversion"), "{error}");
+}
+
+#[test]
+fn runtime_materialization_follows_exact_specialized_targets_and_cycles() {
+    use intersect_model::definitions::{
+        compiler::{materialize_runtime_bundle, materialize_runtime_bundle_closure_with_limits},
+        generic_types::RuntimeType,
+    };
+    let source = source(
+        "class Value { ref owner: Root [0,1]; }
+         class Box<T> { ref value: T [0,1]; }
+         class Output {}
+         class Root { ref boxed: Box<Value> [0,1]; op create() -> Output [0,1]; }",
+    );
+    let bundle = bundle(&source);
+    let resources = ResourceSet::new(&bundle).unwrap();
+    let ty = |name: &str, arguments| {
+        RuntimeType::new(Type::Classifier {
+            declaration: resources
+                .resolve(&source.id, &format!("#//{name}"))
+                .unwrap(),
+            arguments,
+            raw: false,
+        })
+        .unwrap()
+    };
+    let root = ty("Root", vec![]);
+    let value = ty("Value", vec![]);
+    let boxed = ty("Box", vec![value.expression().clone()]);
+    let output = ty("Output", vec![]);
+    assert!(
+        materialize_runtime_bundle(
+            &bundle,
+            &source.id,
+            "urn:extensions",
+            std::slice::from_ref(&root),
+            None
+        )
+        .unwrap_err()
+        .message
+        .contains("missing reference/operation target")
+    );
+    let actual = materialize_runtime_bundle_closure_with_limits(
+        &bundle,
+        &source.id,
+        "urn:extensions",
+        std::slice::from_ref(&root),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let expected = materialize_runtime_bundle(
+        &bundle,
+        &source.id,
+        "urn:extensions",
+        &[root, boxed, value, output],
+        None,
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
 }
 
 #[test]

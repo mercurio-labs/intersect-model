@@ -2,7 +2,9 @@
 use crate::definitions::{
     conversion::InvocationContext,
     resources::DeclarationId,
-    schema::{PreparationError, reserve_preparation, reserve_preparation_value},
+    schema::{
+        EOBJECT_REFERENCE_TOP, PreparationError, reserve_preparation, reserve_preparation_value,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,13 +199,14 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
 
     /// Native type identity does not infer Java instance-class equivalence.
     pub fn operation_parameter_type(&self, target: &TypeTarget) -> Result<ParameterType, String> {
-        self.operation_parameter_type_observed(target, &InvocationContext::default())
+        self.operation_parameter_type_observed(target, &InvocationContext::default(), true)
             .map_err(|error| error.to_string())
     }
     fn operation_parameter_type_observed(
         &self,
         target: &TypeTarget,
         observation: &InvocationContext<'_>,
+        require_conversion: bool,
     ) -> Result<ParameterType, PreparationError> {
         let name = match target {
             TypeTarget::Expression(_) => {
@@ -230,7 +233,14 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
                     .get(name)
                     .ok_or_else(|| format!("Unknown operation datatype {name}"))?;
                 if let Some(application) = datatype.application() {
-                    self.applied_datatype_contract(datatype)?;
+                    if require_conversion
+                        || self
+                            .applied_conversion_contracts
+                            .iter()
+                            .any(|contract| &contract.application == application)
+                    {
+                        self.applied_datatype_contract(datatype)?;
+                    }
                     reserve_preparation(observation, 0, &[application.identity()])?;
                     return Ok(ParameterType::Instantiation {
                         identity: application.identity().to_owned(),
@@ -241,13 +251,26 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
                         .conversion_contracts
                         .iter()
                         .filter(|contract| &contract.datatype == datatype.declaration());
-                    let contract = contracts.next().ok_or(error)?;
-                    if contracts.next().is_some()
-                        || contract.serializable != datatype.serializable()
-                        || contract.provider.name.trim().is_empty()
-                        || contract.provider.version.trim().is_empty()
-                    {
-                        return Err("Invalid operation datatype conversion contract".into());
+                    if let Some(contract) = contracts.next() {
+                        if contracts.next().is_some() {
+                            return Err(format!(
+                                "Multiple operation datatype conversion contracts for {}",
+                                datatype.name()
+                            )
+                            .into());
+                        }
+                        if contract.serializable != datatype.serializable()
+                            || contract.provider.name.trim().is_empty()
+                            || contract.provider.version.trim().is_empty()
+                        {
+                            return Err(format!(
+                                "Invalid operation datatype conversion contract for {}",
+                                datatype.name()
+                            )
+                            .into());
+                        }
+                    } else if require_conversion {
+                        return Err(error.into());
                     }
                 }
                 reserve_preparation_value(datatype.declaration(), observation)?;
@@ -266,6 +289,17 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
                 });
             }
         };
+        if name == EOBJECT_REFERENCE_TOP {
+            self.validate_reference_top()?;
+            let declaration = self
+                .reference_top
+                .as_ref()
+                .ok_or_else(|| format!("Unknown operation class {name}"))?;
+            reserve_preparation_value(declaration, observation)?;
+            return Ok(ParameterType::Classifier {
+                declaration: declaration.clone(),
+            });
+        }
         if !self.classes.contains_key(name) {
             return Err(format!("Unknown operation class {name}").into());
         }
@@ -295,13 +329,14 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
     }
 
     pub fn operation_signature(&self, operation: &Operation) -> Result<Signature, String> {
-        self.operation_signature_observed(operation, &InvocationContext::default())
+        self.operation_signature_observed(operation, &InvocationContext::default(), false)
             .map_err(|error| error.to_string())
     }
     pub(crate) fn operation_signature_observed(
         &self,
         operation: &Operation,
         observation: &InvocationContext<'_>,
+        require_conversion: bool,
     ) -> Result<Signature, PreparationError> {
         if operation.generic {
             return Err(format!(
@@ -310,7 +345,12 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
             )
             .into());
         }
-        self.validate_operation_structure_observed(operation, false, observation)?;
+        self.validate_operation_structure_observed(
+            operation,
+            false,
+            observation,
+            require_conversion,
+        )?;
         let mut parameters = Vec::new();
         for parameter in &operation.parameters {
             observation.work(1).map_err(PreparationError::Observation)?;
@@ -319,7 +359,8 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
                 .target
                 .as_ref()
                 .ok_or("Operation parameter requires a type")?;
-            let ty = self.operation_parameter_type_observed(target, observation)?;
+            let ty =
+                self.operation_parameter_type_observed(target, observation, require_conversion)?;
             reserve_preparation(observation, 32, &[])?;
             parameters.push(ty);
         }
@@ -335,6 +376,7 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
         operation: &Operation,
         allow_open: bool,
         observation: &InvocationContext<'_>,
+        require_conversion: bool,
     ) -> Result<(), PreparationError> {
         if operation.name.is_empty() {
             return Err("Operation name is empty".into());
@@ -365,12 +407,22 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
                 crate::definitions::schema::validate_declaration_order(prior, id)?;
             }
             previous = Some(id);
-            self.validate_operation_value_observed(&parameter.value, allow_open, observation)?;
+            self.validate_operation_value_observed(
+                &parameter.value,
+                allow_open,
+                observation,
+                require_conversion,
+            )?;
             if parameter.value.target.is_none() {
                 return Err("Operation parameter requires a type".into());
             }
         }
-        self.validate_operation_value_observed(&operation.result, allow_open, observation)?;
+        self.validate_operation_value_observed(
+            &operation.result,
+            allow_open,
+            observation,
+            require_conversion,
+        )?;
         Ok(())
     }
 
@@ -379,6 +431,7 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
         value: &TypedElement,
         allow_open: bool,
         observation: &InvocationContext<'_>,
+        require_conversion: bool,
     ) -> Result<(), PreparationError> {
         if value.upper < -1 || (value.upper >= 0 && value.lower > value.upper as usize) {
             return Err("Invalid operation multiplicity".into());
@@ -391,7 +444,7 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
                 reserve_preparation_value(expression, observation)?;
                 crate::definitions::generic_types::Substitution::new(vec![])?.apply(expression)?;
             } else {
-                self.operation_parameter_type_observed(target, observation)?;
+                self.operation_parameter_type_observed(target, observation, require_conversion)?;
             }
         }
         Ok(())
@@ -404,13 +457,14 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
         if let Some(selections) = &self.declared_operation_selections {
             return self.resolved_declared_operations(kind, selections);
         }
-        self.resolve_native_operation_groups(kind, &InvocationContext::default())
+        self.resolve_native_operation_groups(kind, &InvocationContext::default(), false)
             .map_err(|error| error.to_string())
     }
     pub(crate) fn resolve_native_operation_groups<'a>(
         &'a self,
         kind: &'a str,
         observation: &InvocationContext<'_>,
+        require_conversion: bool,
     ) -> Result<Vec<Resolution<'a>>, PreparationError> {
         if self.declared_operation_selections.is_some() {
             return Err(
@@ -422,7 +476,11 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
         let mut indices = BTreeMap::new();
         for entry in self.effective_operations_observed(kind, observation)? {
             observation.work(1).map_err(PreparationError::Observation)?;
-            let signature = self.operation_signature_observed(entry.operation, observation)?;
+            let signature = self.operation_signature_observed(
+                entry.operation,
+                observation,
+                require_conversion,
+            )?;
             let next = groups.len();
             let index = match indices.get(&signature) {
                 Some(index) => *index,

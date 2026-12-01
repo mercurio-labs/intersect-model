@@ -487,3 +487,285 @@ fn int32_validations_run_on_the_direct_executor() -> Result<(), String> {
     assert_eq!(results[0], results[2], "direct and VM issues agree");
     Ok(())
 }
+
+#[test]
+fn validation_can_discriminate_the_declared_class_of_missing_targets() -> Result<(), String> {
+    use intersect_model::core::frozen::{FrozenError, LinkError, ModelBuilder, Validators};
+    let source = r#"rcore 1;
+package example.validationProxies version "1";
+metamodel "urn:validation-proxies" prefix m {
+  abstract class Base { attr marked: Bool [1,1] default true; }
+  class Specific extends Base {}
+  class Owner { ref targets: Base [0,*]; ref target: Base [0,1]; }
+  class PayloadReader extends Owner { ref payload: Base [1,1]; }
+}
+behavior {
+  import model "urn:validation-proxies" as m;
+  bind validate m.PayloadReader = read_payload;
+  bind validate m.Owner = check_targets;
+  fn check_targets(o:m.Owner)->Sequence<Issue> =
+    o.targets.flatMap(|t| specific(t, resource(o))).concat(optional_target(o));
+  fn optional_target(o:m.Owner)->Sequence<Issue> = match o.target {
+    Some(t) => specific(t, resource(o)),
+    None => []
+  };
+  fn specific(t:m.Base, uri:String)->Sequence<Issue> =
+    if isUnresolved(t) {
+      if oclIsKindOf::<m.Specific>(t) {
+        [issue("error", "test.unexpectedProxyClass", uri)]
+      } else { [issue("error", "test.nonSpecific", uri)] }
+    } else { [] };
+  fn read_payload(o:m.PayloadReader)->Sequence<Issue> =
+    if o.payload.marked { [issue("info", "test.marked", "Marked by default")] } else { [] };
+}
+"#;
+    let bundle = bundle("memory:validation-proxies.rcore", source);
+    let entry = &bundle.sources[0].id;
+    let schema = compile_structure_bundle(&bundle, entry, "urn:validation-proxies").map_err(err)?;
+    let declarations: Vec<_> = source_validate_bindings(&bundle.sources[0], ParseLimits::default())
+        .map_err(err)?
+        .iter()
+        .map(|b| (b.declaration, BindingKind::Validate))
+        .collect();
+    let validations = compile_binding_kinds_with_source_limits(
+        &bundle,
+        entry,
+        &declarations,
+        &Limits::default(),
+        ParseLimits::default(),
+    )
+    .map_err(err)?;
+    let mm = Arc::new(Metamodel::freeze(&schema).map_err(err)?);
+    let class = |name| {
+        mm.class(&class_key(&schema, name)?)
+            .ok_or_else(|| format!("Missing {name}"))
+    };
+    let owner = class("Owner")?;
+    let marked = mm
+        .feature(class("Base")?, "marked")
+        .ok_or("missing marked")?;
+    let specific = class("Specific")?;
+    let payload = class("PayloadReader")?;
+    let targets = mm.feature(owner, "targets").ok_or("missing targets")?;
+    let target = mm.feature(owner, "target").ok_or("missing target")?;
+    let payload_target = mm
+        .feature(payload, "payload")
+        .ok_or("missing payload target")?;
+    let mut b = ModelBuilder::new(mm.clone());
+    let checked = b.create("checked", owner, "memory:/é-🚀").map_err(err)?;
+    let missing = b.create("missing", payload, "memory:r").map_err(err)?;
+    let errored = b.create("errored", owner, "memory:r").map_err(err)?;
+    let empty = b.create("empty", owner, "memory:r").map_err(err)?;
+    b.create("#unresolved/5", specific, "memory:r")
+        .map_err(err)?;
+    b.add_proxy(checked, targets, "unresolved").map_err(err)?;
+    b.add_proxy(checked, targets, "#unresolved/5")
+        .map_err(err)?;
+    b.add_proxy(checked, target, "unresolved").map_err(err)?;
+    b.add_proxy(missing, payload_target, "unresolved")
+        .map_err(err)?;
+    b.add_proxy(missing, targets, "unresolved").map_err(err)?;
+    b.add_proxy(errored, target, "resolver-failed")
+        .map_err(err)?;
+    let mut policies = Vec::new();
+    for mode in [Execution::Fast, Execution::Vm, Execution::Shadow] {
+        policies.push((
+            mode,
+            RcoreScopes::new(&mm, &bundle, &validations)
+                .map_err(err)?
+                .with_execution(mode),
+        ));
+    }
+    let linked = b.link_with_failure_view(
+        &|view: &intersect_model::core::frozen::LinkView<'_>, _, _, name: &str| {
+            if name == "resolver-failed" {
+                Err(FrozenError::Scope("resolver failed".into()))
+            } else {
+                Ok(view.lookup(name))
+            }
+        },
+        |view, diagnostics| {
+            assert_eq!(diagnostics.len(), 5);
+            assert_eq!(view.item(checked, targets, 0), Err(LinkError::Unresolved));
+            for (mode, scopes) in &policies {
+                assert!(scopes.issues(view, checked).is_err(), "{mode:?}");
+                let issues = scopes
+                    .check_with_declared_proxy_types(view, [checked, empty])
+                    .unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+                assert_eq!(issues.len(), 2, "{mode:?}: {issues:?}");
+                assert!(issues.iter().all(|issue| issue.object == checked
+                    && issue.issue.code == "test.nonSpecific"
+                    && issue.issue.message == "memory:/é-🚀"));
+                assert!(
+                    scopes
+                        .check_with_declared_proxy_types(view, [missing])
+                        .is_err(),
+                    "{mode:?}"
+                );
+                assert!(
+                    scopes
+                        .check_with_declared_proxy_types(view, [errored])
+                        .is_err(),
+                    "{mode:?}"
+                );
+                let mut visited = Vec::new();
+                scopes
+                    .visit_declared_proxy_checks(
+                        view,
+                        [missing, checked],
+                        &[],
+                        &[],
+                        |object, _, outcome| {
+                            visited.push((object, outcome.map(|issues| issues.len()).ok()));
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    visited,
+                    [(missing, None), (missing, Some(1)), (checked, Some(2))],
+                    "{mode:?}"
+                );
+                let mut selected = Vec::new();
+                scopes
+                    .visit_declared_proxy_checks(view, [missing], &[], &[marked], |_, _, result| {
+                        selected.extend(result.unwrap().into_iter().map(|issue| issue.code));
+                    })
+                    .unwrap();
+                assert_eq!(selected, ["test.marked", "test.nonSpecific"], "{mode:?}");
+                assert!(
+                    scopes
+                        .visit_declared_proxy_checks(view, [missing], &[], &[target], |_, _, _| {
+                            panic!(
+                                "invalid default selection must report before visiting bindings"
+                            );
+                        })
+                        .is_err()
+                );
+            }
+            assert_eq!(view.value(checked, target), Err(LinkError::Unresolved));
+        },
+    );
+    assert!(linked.is_err());
+    Ok(())
+}
+
+#[test]
+fn partial_validation_can_read_selected_ownership_defaults_without_writing() -> Result<(), String> {
+    use intersect_model::core::frozen::{LinkValue, ModelBuilder};
+    let source = r#"rcore 1;
+package example.validationDefaults version "1";
+metamodel "urn:validation-defaults" prefix m {
+  class Group { ref children: Child [0,*] containment opposite Child.home; }
+  class Child {
+    attr isMarked: Bool [1,1] default false;
+    ref home: Group [0,1] opposite Group.children;
+    ref group: Group [1,1];
+    ref trigger: Group [0,1];
+  }
+}
+behavior {
+  import model "urn:validation-defaults" as m;
+  bind default m.Child.group = owning;
+  bind default m.Child.isMarked = marked;
+  bind validate m.Child = checked;
+  fn owning(c:m.Child)->Sequence<m.Group> = match c.home {
+    Some(group) => Sequence([group]),
+    None => []
+  };
+  fn marked(c:m.Child)->Sequence<Bool> = match c.home { Some(_) => [true], None => [false] };
+  fn checked(c:m.Child)->Sequence<Issue> =
+    [issue("info", "test.owner", identity(c.group) + (if c.isMarked { ":yes" } else { ":no" }))];
+}
+"#;
+    let bundle = bundle("memory:validation-defaults.rcore", source);
+    let entry = &bundle.sources[0].id;
+    let schema =
+        compile_structure_bundle(&bundle, entry, "urn:validation-defaults").map_err(err)?;
+    let limits = ParseLimits::default();
+    let declarations: Vec<_> = intersect_model::definitions::rcore_scope::source_default_bindings(
+        &bundle.sources[0],
+        limits,
+    )
+    .map_err(err)?
+    .into_iter()
+    .map(|binding| (binding.declaration, BindingKind::Default))
+    .chain(
+        source_validate_bindings(&bundle.sources[0], limits)
+            .map_err(err)?
+            .into_iter()
+            .map(|binding| (binding.declaration, BindingKind::Validate)),
+    )
+    .collect();
+    let bindings = compile_binding_kinds_with_source_limits(
+        &bundle,
+        entry,
+        &declarations,
+        &Limits::default(),
+        ParseLimits::default(),
+    )
+    .map_err(err)?;
+    let mm = Arc::new(Metamodel::freeze(&schema).map_err(err)?);
+    let group_class = mm
+        .class(&class_key(&schema, "Group")?)
+        .ok_or("missing Group")?;
+    let child_class = mm
+        .class(&class_key(&schema, "Child")?)
+        .ok_or("missing Child")?;
+    let children = mm
+        .feature(group_class, "children")
+        .ok_or("missing children")?;
+    let home = mm.feature(child_class, "home").ok_or("missing home")?;
+    let default = mm.feature(child_class, "group").ok_or("missing group")?;
+    let trigger = mm
+        .feature(child_class, "trigger")
+        .ok_or("missing trigger")?;
+    let marker = mm
+        .feature(child_class, "isMarked")
+        .ok_or("missing isMarked")?;
+    let mut b = ModelBuilder::new(mm.clone());
+    let parent = b.create("parent", group_class, "memory:r").map_err(err)?;
+    let other = b.create("manual", group_class, "memory:r").map_err(err)?;
+    let child = b.create("child", child_class, "memory:r").map_err(err)?;
+    let manual = b.create("override", child_class, "memory:r").map_err(err)?;
+    b.add_ref(parent, children, child).map_err(err)?;
+    b.add_ref(parent, children, manual).map_err(err)?;
+    b.add_ref(manual, default, other).map_err(err)?;
+    b.set_attribute(manual, marker, serde_json::json!(false))
+        .map_err(err)?;
+    b.add_proxy(child, trigger, "missing").map_err(err)?;
+    let mut policies = Vec::new();
+    for execution in [Execution::Fast, Execution::Vm, Execution::Shadow] {
+        policies.push(
+            RcoreScopes::new(&mm, &bundle, &bindings)
+                .map_err(err)?
+                .with_execution(execution),
+        );
+    }
+    let linked = b.link_with_failure_view(&ById, |view, _| {
+        let original_home = view.value(child, home);
+        let original_group = view.value(child, default);
+        let original_marker = view.value(child, marker);
+        assert!(!matches!(original_home, Ok(Some(LinkValue::Ref(_)))));
+        assert!(!matches!(original_group, Ok(Some(LinkValue::Ref(_)))));
+        for scopes in &policies {
+            let mut visited = Vec::new();
+            scopes
+                .visit_declared_proxy_checks(
+                    view,
+                    [child, manual],
+                    &[default, marker],
+                    &[],
+                    |_, _, result| {
+                        visited.extend(result.unwrap().into_iter().map(|issue| issue.message));
+                    },
+                )
+                .unwrap();
+            assert_eq!(visited, ["parent:yes", "manual:no"]);
+        }
+        assert_eq!(view.value(child, home), original_home);
+        assert_eq!(view.value(child, default), original_group);
+        assert_eq!(view.value(child, marker), original_marker);
+    });
+    assert!(linked.is_err());
+    Ok(())
+}
