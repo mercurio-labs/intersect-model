@@ -184,9 +184,19 @@ fn reference_only_top_does_not_synthesize_operation_classes() {
         sources: vec![source],
         namespaces: vec![],
     };
-    let error = materialize_runtime_types(&bundle, &[owner], None).unwrap_err();
-    assert!(
-        error.to_string().contains("Unknown operation class"),
-        "{error}"
+    let schema = materialize_runtime_types(&bundle, std::slice::from_ref(&owner), None).unwrap();
+    schema.validate_instantiations().unwrap();
+    assert_eq!(
+        schema.reference_top,
+        Some(eobject_reference_top_declaration().unwrap())
+    );
+    assert_eq!(schema.classes.len(), 1);
+    let owner_key = schema.class_key_for_type(&owner).unwrap();
+    let operations = &schema.classes[owner_key].operations;
+    assert_eq!(operations.len(), 1);
+    let target = operations[0].result.target.as_ref().unwrap();
+    assert_eq!(
+        target,
+        &intersect_model::definitions::operations::TypeTarget::Class(EOBJECT_REFERENCE_TOP.into())
     );
 }
