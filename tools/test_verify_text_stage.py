@@ -1,6 +1,7 @@
 """Negative controls for the staged runtime qualification boundary."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -34,7 +35,10 @@ class VerificationTests(unittest.TestCase):
             self.assertFalse((stage / 'result').exists())
 
     def test_missing_or_inconsistent_provenance_cannot_award_strict_isolation(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        # A CI checkout counts as an available original workspace, which is
+        # reported before incomplete provenance. This case is about provenance.
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict(os.environ):
+            os.environ.pop('GITHUB_WORKSPACE', None)
             root = Path(temporary)
             legacy = {'source_root': str(root / 'absent')}
             stage = root / 'stage'
