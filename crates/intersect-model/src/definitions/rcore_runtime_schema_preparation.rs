@@ -62,7 +62,7 @@ struct ReportScan {
 impl ReportScan {
     // Exactly the former parents -> member signatures -> reference bounds ->
     // reference erasures order. Finish this scan before popping the next LIFO type.
-    fn advance(&mut self, pending: &mut Vec<ModelType>, resources: &ResourceSet) -> Result<bool> {
+    fn advance(&mut self, pending: &mut Vec<ModelType>, resolver: &Resolver) -> Result<bool> {
         let target = match &mut self.scan {
             Scan::Parents(index) => {
                 if let Some(parent) = self.report.parents.get(*index) {
@@ -135,10 +135,12 @@ impl ReportScan {
         let ModelType::Classifier { declaration, .. } = target else {
             return Ok(false);
         };
-        if declaration.source == *crate::definitions::compiler::standard_datatype_source_id() {
+        if declaration.source == *crate::definitions::compiler::standard_datatype_source_id()
+            && declaration == crate::definitions::schema::eobject_reference_top_declaration_ref()?
+        {
             return Ok(false);
         }
-        let node = resources.node(declaration)?;
+        let node = resolver.resources(declaration).node(declaration)?;
         if node.attributes.iter().any(|attribute| {
             attribute.name.namespace.as_deref() == Some(crate::definitions::ecore::XSI)
                 && attribute.name.local == "type"
@@ -366,7 +368,7 @@ impl<'bundle> RuntimeSchemaPreparation<'bundle> {
                     return Ok(false);
                 }
                 if let Some(report) = &mut self.report {
-                    if report.advance(&mut self.pending, &models.resources)? {
+                    if report.advance(&mut self.pending, holder.borrow_owner())? {
                         self.report = None;
                     }
                     return Ok(false);
@@ -443,6 +445,9 @@ impl<'bundle> RuntimeSchemaPreparation<'bundle> {
                                 .conversions
                                 .is_none()
                                 .then(|| models.runtime_operations.clone()),
+                            // Operation signatures may mention datatypes this
+                            // property query never reads or constructs.
+                            true,
                             context,
                         )?,
                     ));
@@ -534,6 +539,8 @@ impl<'bundle> RuntimeSchemaPreparation<'bundle> {
 // retained here, outside the pure AST future and without executable providers.
 pub(crate) struct ModelFeaturePreparation<'bundle> {
     bundle: &'bundle DefinitionBundle,
+    conversions: Option<&'bundle crate::definitions::conversion::ConversionRegistry<'bundle>>,
+    source_limits: crate::definitions::ecore::ParseLimits,
     sources: Option<Box<ResourceSetPreparation<'bundle>>>,
     models: Option<ModelTypes<'bundle>>,
     expression: ModelType,
@@ -548,10 +555,21 @@ const FEATURE_BYTES: usize = 4096;
 const _: () =
     assert!(std::mem::size_of::<ModelFeaturePreparation<'static>>() + 128 <= FEATURE_BYTES);
 impl<'bundle> ModelFeaturePreparation<'bundle> {
+    #[cfg(test)]
     pub(crate) fn begin(
         bundle: &'bundle DefinitionBundle,
         expression: ModelType,
         name: String,
+        context: &InvocationContext<'_>,
+    ) -> Result<Self> {
+        Self::begin_with_conversions(bundle, expression, name, None, Default::default(), context)
+    }
+    pub(crate) fn begin_with_conversions(
+        bundle: &'bundle DefinitionBundle,
+        expression: ModelType,
+        name: String,
+        conversions: Option<&'bundle crate::definitions::conversion::ConversionRegistry<'bundle>>,
+        source_limits: crate::definitions::ecore::ParseLimits,
         context: &InvocationContext<'_>,
     ) -> Result<Self> {
         context
@@ -560,13 +578,12 @@ impl<'bundle> ModelFeaturePreparation<'bundle> {
         context
             .retain_storage(FEATURE_BYTES)
             .map_err(ModelPreparationError::Observation)?;
-        let sources = ResourceSetPreparation::begin_with_retained_bundle(
-            bundle,
-            Default::default(),
-            context,
-        )?;
+        let sources =
+            ResourceSetPreparation::begin_with_retained_bundle(bundle, source_limits, context)?;
         Ok(Self {
             bundle,
+            conversions,
+            source_limits,
             sources: Some(Box::new(sources)),
             models: None,
             expression,
@@ -604,8 +621,8 @@ impl<'bundle> ModelFeaturePreparation<'bundle> {
                     .finish()?;
                 self.models = Some(ModelTypes::with_source_resources(
                     self.bundle,
-                    None,
-                    Default::default(),
+                    self.conversions,
+                    self.source_limits,
                     sources,
                 ));
             }

@@ -58,6 +58,7 @@ impl FrozenStore {
             let feature = mm
                 .feature(header.class, field)
                 .ok_or_else(|| format!("Unknown feature {}.{field}", mm.class_key(header.class)))?;
+            let feature = mm.write_feature(header.class, feature);
             let offset = mm
                 .slot(header.class, feature)
                 .ok_or("Derived values cannot be stored")?;

@@ -1118,38 +1118,55 @@ impl<'a, 'ctx, I: super::inputs::InputFamily> State<'_, 'a, 'ctx, I> {
                         InstructionKind::Text { op, value } => {
                             use intersect_model::definitions::rcore_behavior::ir_v2::TextOp;
                             let operand = self.operand(*value, ins.span)?;
-                            let input = match (op, &self.node(operand)?.data) {
-                                (TextOp::Hex, Data::Scalar(value)) => {
-                                    value.payload.as_str().map(str::to_owned)
-                                }
-                                (TextOp::Identity, Data::Model(payload)) => payload
-                                    .get("element")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned),
-                                (TextOp::Resource, Data::Model(_)) => {
-                                    return Err(self.error(
-                                        ExecutionErrorKind::Unsupported,
-                                        "resource is available only on the direct executor",
-                                        Some(ins.span),
-                                    ));
-                                }
-                                _ => None,
-                            };
-                            let input = input.ok_or_else(|| {
-                                self.invalid("text primitive operand", Some(ins.span))
-                            })?;
-                            let text = if *op == TextOp::Hex {
-                                let mut hex = String::with_capacity(input.len() * 2);
-                                for byte in input.bytes() {
-                                    self.step(ins.span)?;
-                                    hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-                                    hex.push(char::from(HEX_DIGITS[usize::from(byte & 15)]));
-                                }
-                                hex
+                            if *op == TextOp::IsUnresolved {
+                                let value = I::direct_unresolved(self, operand, ins.span)?;
+                                self.alloc(
+                                    ins.ty,
+                                    Data::Scalar(intersect_model::definitions::rcore_behavior::ir::Value {
+                                        ty: intersect_model::definitions::rcore_behavior::ir::ValueType::Scalar(
+                                            intersect_model::definitions::rcore_behavior::types::Scalar::Bool,
+                                        ),
+                                        payload: serde_json::Value::Bool(value),
+                                    }),
+                                    Some(ins.span),
+                                )?
                             } else {
-                                input
-                            };
-                            self.alloc(
+                                let input = match (op, &self.node(operand)?.data) {
+                                    (TextOp::Hex, Data::Scalar(value)) => {
+                                        value.payload.as_str().map(str::to_owned)
+                                    }
+                                    (TextOp::Identity, Data::Model(payload)) => payload
+                                        .get("element")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned),
+                                    (TextOp::Resource, Data::Model(_)) => Some(
+                                        I::direct_resource(self, operand, ins.span)?.ok_or_else(
+                                            || {
+                                                self.error(
+                                            ExecutionErrorKind::Unsupported,
+                                            "resource requires an object resource read capability",
+                                            Some(ins.span),
+                                        )
+                                            },
+                                        )?,
+                                    ),
+                                    _ => None,
+                                };
+                                let input = input.ok_or_else(|| {
+                                    self.invalid("text primitive operand", Some(ins.span))
+                                })?;
+                                let text = if *op == TextOp::Hex {
+                                    let mut hex = String::with_capacity(input.len() * 2);
+                                    for byte in input.bytes() {
+                                        self.step(ins.span)?;
+                                        hex.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+                                        hex.push(char::from(HEX_DIGITS[usize::from(byte & 15)]));
+                                    }
+                                    hex
+                                } else {
+                                    input
+                                };
+                                self.alloc(
                                 ins.ty,
                                 Data::Scalar(intersect_model::definitions::rcore_behavior::ir::Value {
                                     ty: intersect_model::definitions::rcore_behavior::ir::ValueType::Scalar(
@@ -1159,6 +1176,7 @@ impl<'a, 'ctx, I: super::inputs::InputFamily> State<'_, 'a, 'ctx, I> {
                                 }),
                                 Some(ins.span),
                             )?
+                            }
                         }
                         InstructionKind::Split { value, separator } => {
                             let text = self.operand(*value, ins.span)?;

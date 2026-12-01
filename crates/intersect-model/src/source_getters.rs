@@ -10,7 +10,7 @@ use crate::{
             ir_v2::{DataWire, Limits, ValueWire},
             types::Scalar,
         },
-        rcore_getter::{VerifiedGetter, compile_getter},
+        rcore_getter::{VerifiedGetter, compile_getter_with_context},
         scalars::Builtin,
         schema::{Derivation, Expression, Feature, Package, Schema},
     },
@@ -40,6 +40,7 @@ impl SourceGetters {
             &package.schema,
             &package.semantics.derived,
             bundle,
+            None,
             limits,
             source_limits,
         )
@@ -48,6 +49,7 @@ impl SourceGetters {
         schema: &Schema,
         rules: &[Derivation],
         bundle: &DefinitionBundle,
+        conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
         limits: &Limits,
         source_limits: ParseLimits,
     ) -> Result<Self, crate::rcore::RcoreError> {
@@ -60,7 +62,14 @@ impl SourceGetters {
             else {
                 continue;
             };
-            let getter = compile_getter(bundle, source, *declaration, limits, source_limits)?;
+            let getter = compile_getter_with_context(
+                bundle,
+                source,
+                *declaration,
+                conversions,
+                limits,
+                source_limits,
+            )?;
             let receiver = schema.class_key_for_type(getter.receiver())?;
             let member = schema.feature_by_id(receiver, getter.member())?;
             if receiver != rule.class || member.feature.name != rule.feature {
@@ -181,7 +190,7 @@ pub(crate) fn getter_result(
     observation: &crate::definitions::conversion::InvocationContext<'_>,
 ) -> Result<Value, String> {
     if !feature.reference {
-        return scalar_result(value, feature);
+        return attribute_result(value, feature);
     }
     fn identity(value: ValueWire) -> Result<Value, String> {
         let DataWire::Model(mut payload) = value.data else {
@@ -223,10 +232,8 @@ pub(crate) fn getter_result(
     Ok(Value::Array(result))
 }
 
-/// Preserve storage's canonical scalar codecs, including tagged Int64 transport.
-/// Reference results use the shared live authority and the projection above;
-/// custom datatypes and assignment history remain explicitly unsupported here.
-pub(crate) fn scalar_result(value: ValueWire, feature: &Feature) -> Result<Value, String> {
+/// Retain the verified nominal payload or project the checked scalar to storage.
+fn attribute_result(value: ValueWire, feature: &Feature) -> Result<Value, String> {
     let value = if feature.lower == 0 {
         match value.data {
             DataWire::None => return Ok(Value::Null),
@@ -236,6 +243,12 @@ pub(crate) fn scalar_result(value: ValueWire, feature: &Feature) -> Result<Value
     } else {
         value
     };
+    if feature.datatype.is_some() {
+        let DataWire::Datatype(value) = value.data else {
+            return Err("Source getter requires a nominal datatype value".into());
+        };
+        return Ok(value);
+    }
     let DataWire::Scalar(value) = value.data else {
         return Err("Source getter requires a scalar value".into());
     };

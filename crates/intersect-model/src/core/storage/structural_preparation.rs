@@ -491,6 +491,23 @@ impl StructuralPreparation {
     /// Drain a private audit without retaining codec continuations for fields
     /// whose validation is entirely schema-local.
     pub(super) fn run(
+        self,
+        store: &(impl ModelRead + ?Sized),
+        schema: &intersect_model::definitions::schema::SchemaRepresentation<
+            impl intersect_model::definitions::schema::RuntimeAlternative,
+        >,
+        conversions: Option<&ConversionRegistry<'_>>,
+        scoped: Option<&InvocationContext<'_>>,
+    ) -> StorageResult<OwnershipIndex> {
+        self.run_with_shapes(
+            store,
+            schema,
+            conversions,
+            scoped,
+            &mut NoConstructionShapes,
+        )
+    }
+    pub(super) fn run_with_shapes<D: ConstructionShapes>(
         mut self,
         store: &(impl ModelRead + ?Sized),
         schema: &intersect_model::definitions::schema::SchemaRepresentation<
@@ -498,6 +515,7 @@ impl StructuralPreparation {
         >,
         conversions: Option<&ConversionRegistry<'_>>,
         scoped: Option<&InvocationContext<'_>>,
+        shapes: &mut D,
     ) -> StorageResult<OwnershipIndex> {
         self.synchronous = scoped.is_none() && conversions.is_none();
         if self.synchronous
@@ -507,18 +525,21 @@ impl StructuralPreparation {
             && self.references == DraftReferencePolicy::Resolved
             && matches!(self.stage, Stage::Start)
             && self.features.is_empty()
+            && !shapes.has_reference_views()
             && store.may_accept_structure()
             && Self::accepted(store, schema)
         {
             return Ok(self.owners);
         }
         let mut completed = CompletedReferences::default();
+        let reuse_references = self.synchronous && !shapes.has_reference_views();
         while !self.advance_cached(
             store,
             schema,
             conversions,
             scoped,
-            self.synchronous.then_some(&mut completed),
+            shapes,
+            reuse_references.then_some(&mut completed),
         )? {}
         self.finish()
     }
@@ -540,7 +561,7 @@ impl StructuralPreparation {
         probe.synchronous = true;
         while matches!(probe.stage, Stage::Start | Stage::Revision) {
             if probe
-                .advance_cached(store, schema, None, None, None)
+                .advance_cached(store, schema, None, None, &mut NoConstructionShapes, None)
                 .is_err()
             {
                 return false;
@@ -556,7 +577,7 @@ impl StructuralPreparation {
             Stage::Cache | Stage::CachePrepare | Stage::CacheOrder
         ) {
             if probe
-                .advance_cached(store, schema, None, None, None)
+                .advance_cached(store, schema, None, None, &mut NoConstructionShapes, None)
                 .is_err()
             {
                 return false;
@@ -582,7 +603,14 @@ impl StructuralPreparation {
         conversions: Option<&ConversionRegistry<'_>>,
         scoped: Option<&InvocationContext<'_>>,
     ) -> StorageResult<bool> {
-        self.advance_cached(store, schema, conversions, scoped, None)
+        self.advance_cached(
+            store,
+            schema,
+            conversions,
+            scoped,
+            &mut NoConstructionShapes,
+            None,
+        )
     }
     fn advance_cached(
         &mut self,
@@ -592,6 +620,7 @@ impl StructuralPreparation {
         >,
         conversions: Option<&ConversionRegistry<'_>>,
         scoped: Option<&InvocationContext<'_>>,
+        shapes: &mut impl ConstructionShapes,
         completed: Option<&mut CompletedReferences>,
     ) -> StorageResult<bool> {
         if self.checked_schema.is_some() {
@@ -604,15 +633,8 @@ impl StructuralPreparation {
             return Err("Structural preparation has failed".into());
         }
         self.ordinary_schema_started = true;
-        let result = self.advance_inner(
-            store,
-            schema,
-            conversions,
-            scoped,
-            &mut NoConstructionShapes,
-            None,
-            completed,
-        );
+        let result =
+            self.advance_inner(store, schema, conversions, scoped, shapes, None, completed);
         if result.is_err() {
             self.failed = true;
         }
@@ -1263,6 +1285,10 @@ impl StructuralPreparation {
         }
         if matches!(self.stage, Stage::Feature) {
             observation.work(1)?;
+            if schema.allows_unconverted_attribute_absence(field, observation)? {
+                self.stage = Stage::FeatureReady;
+                return Ok(());
+            }
             self.conversion = Some(Box::new(
                 intersect_model::definitions::schema::RuntimeAttributeConversionPreparation::from_prepared_with_sources(
                     class, field, self.features.get(class).ok_or("Missing prepared features")?.lookup(),
@@ -1456,7 +1482,17 @@ impl StructuralPreparation {
                     .shape
                     .as_mut()
                     .ok_or("Missing feature shape preparation")?;
-                if shape.advance(value, || observation.work(1))? {
+                let complete = if D::REPEATED_REFERENCES && field.reference && !field.containment {
+                    shape.advance_with_occurrences(
+                        value,
+                        || observation.work(1),
+                        |index, target| target.as_str().is_some_and(|target|
+                            shapes.repeated_reference(element.id(), name, index, target)),
+                    )?
+                } else {
+                    shape.advance(value, || observation.work(1))?
+                };
+                if complete {
                     self.shape = None;
                     self.stage = Stage::Value;
                 }
@@ -1498,14 +1534,19 @@ impl StructuralPreparation {
                             preparation = Some(reused);
                             return Ok(());
                         }
-                        let source = if self.synchronous {
+                        let raw_view = shapes.reference_view(element.id(), name, self.atom, id);
+                        let source = if self.synchronous || raw_view.is_some() {
                             prepared_fields.selected_reference(element.class(), name, field, schema, observation)?
                         } else {
                             None
                         };
+                        let projected = raw_view.map(|raw| {
+                            let source = source.as_ref().ok_or("Missing reference source declaration")?;
+                            schema.checked_reference_class_view(source.declared, raw)
+                        }).transpose()?;
                         preparation = Some(match source {
                             Some(source) => intersect_model::definitions::schema::ReferenceConformancePreparation::from_selected_source_observed(
-                                element.class(), name, target_class, source.owner, source.declared, observation,
+                                element.class(), name, target_class, source.owner, projected.as_ref().unwrap_or(source.declared), observation,
                             ),
                             None => intersect_model::definitions::schema::ReferenceConformancePreparation::new_observed(
                                 element.class(), name, target_class, observation,

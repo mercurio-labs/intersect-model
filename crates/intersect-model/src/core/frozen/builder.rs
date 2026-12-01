@@ -6,6 +6,7 @@ use super::{
     metamodel::{ClassId, FeatureId, FeatureKind, Metamodel},
     model::{Header, Model, ModelData, ObjId, PreparedFacts, Proxy, Slot},
 };
+use crate::core::storage::ResolvedReferenceOccurrences;
 use serde_json::Value;
 use std::{
     any::Any,
@@ -251,11 +252,57 @@ impl ModelBuilder {
         Ok(())
     }
 
+    /// Fill selected single-valued attributes needed by linking. Providers
+    /// must be able to compute these defaults from the constructed model.
+    /// Explicit assignments and prepared objects are left as supplied.
+    pub fn complete_pre_link_defaults(
+        self,
+        defaults: &dyn Defaults,
+        features: &[FeatureId],
+    ) -> Result<Self, Diagnostics> {
+        if features.iter().any(|feature| {
+            self.metamodel
+                .feature_info(*feature)
+                .is_none_or(|info| info.kind != FeatureKind::Attribute || info.many)
+        }) {
+            return Err(Diagnostics(vec![Violation::Resolver(
+                "Pre-link defaults require single-valued attributes".into(),
+            )]));
+        }
+        let mut staged = LinkedModel {
+            metamodel: self.metamodel,
+            data: self.data,
+            prepared: self.prepared,
+            layer: self.layer,
+        };
+        staged.apply_defaults(defaults, features, true)?;
+        Ok(Self {
+            metamodel: staged.metamodel,
+            data: staged.data,
+            prepared: staged.prepared,
+            layer: staged.layer,
+        })
+    }
+
     /// Resolve every proxy, on demand: a resolver may read other references
     /// through the view, which resolves them first and remembers the result.
     /// A reference that depends on itself is reported as a cycle. All failures
     /// are reported together; opposites are then completed in one O(E) pass.
     pub fn link(self, resolver: &impl Resolver) -> Result<LinkedModel, Diagnostics> {
+        self.link_with_failure_view(resolver, |_, _| {})
+    }
+
+    /// Link as in [Self::link]. If reference resolution fails, let the host
+    /// inspect the construction graph after all proxy attempts have finished.
+    /// Successful references are readable and failed references still report
+    /// [LinkError::Unresolved]. This view is available only for the callback
+    /// and before opposite or default completion. The link still returns its
+    /// original diagnostics.
+    pub fn link_with_failure_view(
+        self,
+        resolver: &impl Resolver,
+        on_failure: impl FnOnce(&LinkView<'_>, &[Violation]),
+    ) -> Result<LinkedModel, Diagnostics> {
         let Self {
             metamodel,
             mut data,
@@ -263,7 +310,7 @@ impl ModelBuilder {
             mut layer,
         } = self;
         let resolved: Vec<Option<ObjId>> = {
-            let view = LinkView::new(
+            let mut view = LinkView::new(
                 &metamodel,
                 &data,
                 resolver,
@@ -273,8 +320,9 @@ impl ModelBuilder {
                 // Failures are recorded in the view; keep going to report all.
                 let _ = view.resolve_proxy(proxy as u32);
             }
-            let problems = view.problems.into_inner();
+            let problems = std::mem::take(view.problems.get_mut());
             if !problems.is_empty() {
+                on_failure(&view, &problems);
                 return Err(Diagnostics(problems));
             }
             view.states
@@ -478,6 +526,23 @@ impl LinkedModel {
         if features.is_empty() {
             return Ok(self);
         }
+        self.apply_defaults(defaults, &features, false)?;
+        complete_opposites(
+            &self.metamodel,
+            &mut self.data,
+            self.prepared,
+            self.layer.as_mut(),
+        )
+        .map_err(|v| Diagnostics(vec![v]))?;
+        Ok(self)
+    }
+
+    fn apply_defaults(
+        &mut self,
+        defaults: &dyn Defaults,
+        features: &[FeatureId],
+        before_link: bool,
+    ) -> Result<(), Diagnostics> {
         let mut writes: Vec<(ObjId, FeatureId, Vec<DefaultItem>)> = Vec::new();
         let mut problems = Vec::new();
         {
@@ -491,25 +556,26 @@ impl LinkedModel {
             for index in self.prepared..self.data.headers.len() {
                 let obj = ObjId(index as u32);
                 let class = self.data.headers[index].class;
-                for feature in &features {
-                    // A feature redefined in this class takes its value from the
-                    // redefining feature, which has its own default if any.
-                    if self.metamodel.redefined_by(class, *feature).is_some() {
-                        continue;
-                    }
-                    let Some(slot) = self.metamodel.slot(class, *feature) else {
+                for feature in features {
+                    let Some(empty) = view.default_slot(obj, class, *feature) else {
                         continue;
                     };
                     let header = &self.data.headers[index];
-                    let value = self.data.slots[header.slots as usize + slot];
-                    let unassigned = matches!(value, Slot::Default | Slot::Absent);
-                    let empty = self.data.is_empty_slot(&self.metamodel, *feature, value);
-                    if !unassigned && !empty {
-                        continue;
-                    }
                     match defaults.values(&view, obj, *feature) {
                         // Already holds no value.
                         Ok(values) if values.is_empty() && empty => {}
+                        Ok(values)
+                            if before_link
+                                && values
+                                    .iter()
+                                    .any(|value| matches!(value, DefaultItem::Object(_))) =>
+                        {
+                            problems.push(Violation::Resolver(format!(
+                                "pre-link default {}.{} returned a reference",
+                                self.data.strings.resolve(header.id),
+                                self.metamodel.feature_name(*feature)
+                            )));
+                        }
                         Ok(values) => writes.push((obj, *feature, values)),
                         Err(error) => problems.push(Violation::Resolver(format!(
                             "default {}.{}: {error}",
@@ -562,14 +628,7 @@ impl LinkedModel {
         if !problems.is_empty() {
             return Err(Diagnostics(problems));
         }
-        complete_opposites(
-            &self.metamodel,
-            &mut self.data,
-            self.prepared,
-            self.layer.as_mut(),
-        )
-        .map_err(|v| Diagnostics(vec![v]))?;
-        Ok(self)
+        Ok(())
     }
     /// One O(N + E) structural pass; the returned Model is the proof. A
     /// load that kept its prepared objects in place
@@ -587,10 +646,30 @@ impl LinkedModel {
         self,
         delegated: Option<&dyn Fn(ClassId, FeatureId) -> bool>,
     ) -> Result<Model, Diagnostics> {
+        self.validate_completion(delegated, None)
+    }
+
+    /// Validate a construction with exact positions and targets recorded by its
+    /// source linker. Repeated non-containment references can retain a matching
+    /// recorded occurrence. All other structural checks still apply.
+    pub fn validate_with_resolved_occurrences(
+        self,
+        occurrences: &ResolvedReferenceOccurrences,
+    ) -> Result<Model, Diagnostics> {
+        self.validate_completion(None, (!occurrences.is_empty()).then_some(occurrences))
+    }
+
+    fn validate_completion(
+        self,
+        delegated: Option<&dyn Fn(ClassId, FeatureId) -> bool>,
+        occurrences: Option<&ResolvedReferenceOccurrences>,
+    ) -> Result<Model, Diagnostics> {
         // With nothing delegated, a valid model is valid whatever a later
-        // validation delegates.
-        let strict = delegated.is_none().then_some(true);
-        if let Some(layer) = &self.layer {
+        // validation delegates. Construction evidence is local to this load.
+        let strict = (delegated.is_none() && occurrences.is_none()).then_some(true);
+        if let Some(layer) = &self.layer
+            && occurrences.is_none()
+        {
             // The prepared objects nothing wrote to are valid as they are
             // only if they were valid with nothing delegated.
             let changed = layer
@@ -626,7 +705,12 @@ impl LinkedModel {
                 });
             }
         }
-        let containers = super::validate::validate(&self.metamodel, &self.data, delegated)?;
+        let containers = super::validate::validate_with_occurrences(
+            &self.metamodel,
+            &self.data,
+            delegated,
+            occurrences,
+        )?;
         let mut data = self.data;
         data.apply_containers(containers);
         Ok(Model {
@@ -652,6 +736,7 @@ enum ProxyState {
     Pending,
     Active,
     Resolved(ObjId),
+    Unresolved,
     Failed,
 }
 
@@ -687,6 +772,61 @@ pub enum LinkValue<'a> {
     /// A many-valued member with this many items; read them with `item`.
     Many(usize),
     Json(&'a Value),
+}
+
+/// One pending reference in the current link phase.
+pub struct LinkOccurrence<'view, 'model> {
+    view: &'view LinkView<'model>,
+    proxy: u32,
+    pub owner: ObjId,
+    pub feature: FeatureId,
+    pub spelling: &'model str,
+}
+
+#[derive(Default)]
+struct ProxyPositions(RefCell<FxHashMap<u32, FxHashMap<u32, usize>>>);
+
+impl<'view, 'model> LinkOccurrence<'view, 'model> {
+    pub fn view(&self) -> &'view LinkView<'model> {
+        self.view
+    }
+
+    /// Position in the live feature's list, including any resolved items
+    /// before this proxy. A single-valued feature has no index.
+    pub fn index(&self) -> Result<Option<usize>, FrozenError> {
+        let view = self.view;
+        match view.data.slot(view.metamodel, self.owner, self.feature) {
+            Some(Slot::Proxy(proxy)) if proxy == self.proxy => Ok(None),
+            Some(Slot::Many(list)) => {
+                let items = view
+                    .data
+                    .lists
+                    .get(list as usize)
+                    .ok_or(FrozenError::UnknownObject)?;
+                let cache = view.phase_value::<ProxyPositions>();
+                let mut cache = cache.0.borrow_mut();
+                let positions = cache.entry(list).or_insert_with(|| {
+                    items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, slot)| {
+                            if let Slot::Proxy(proxy) = slot {
+                                Some((*proxy, index))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                });
+                positions
+                    .get(&self.proxy)
+                    .copied()
+                    .map(Some)
+                    .ok_or(FrozenError::UnknownObject)
+            }
+            _ => Err(FrozenError::UnknownObject),
+        }
+    }
 }
 
 /// Read-only view handed to resolvers during linking. Containment is indexed
@@ -748,6 +888,51 @@ impl<'a> LinkView<'a> {
     }
     pub fn is_empty(&self) -> bool {
         self.data.headers.is_empty()
+    }
+    /// Constructed object identities in storage order.
+    pub fn objects(&self) -> impl ExactSizeIterator<Item = ObjId> + '_ {
+        (0..self.data.headers.len()).map(|index| ObjId(index as u32))
+    }
+    /// If a default may fill this stored slot, whether the slot is empty.
+    pub(crate) fn default_slot(
+        &self,
+        object: ObjId,
+        class: ClassId,
+        feature: FeatureId,
+    ) -> Option<bool> {
+        if self.metamodel.redefined_by(class, feature).is_some() {
+            return None;
+        }
+        let value = self.data.slot(self.metamodel, object, feature)?;
+        let empty = self.data.is_empty_slot(self.metamodel, feature, value);
+        (empty || matches!(value, Slot::Default | Slot::Absent)).then_some(empty)
+    }
+    pub(crate) fn unresolved_occurrences(
+        &self,
+    ) -> Result<impl Iterator<Item = LinkOccurrence<'_, 'a>> + '_, FrozenError> {
+        if self
+            .states
+            .borrow()
+            .iter()
+            .any(|state| matches!(state, ProxyState::Pending | ProxyState::Active))
+        {
+            return Err(FrozenError::Scope(
+                "Validation requires the finished reference resolution pass".into(),
+            ));
+        }
+        Ok(self
+            .data
+            .proxies
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| matches!(self.states.borrow()[*index], ProxyState::Unresolved))
+            .map(|(index, record)| LinkOccurrence {
+                view: self,
+                proxy: index as u32,
+                owner: record.owner,
+                feature: record.feature,
+                spelling: self.data.strings.resolve(record.spelling),
+            }))
     }
     pub fn lookup(&self, identity: &str) -> Option<ObjId> {
         let sym = self.data.strings.get(identity)?;
@@ -912,7 +1097,22 @@ impl<'a> LinkView<'a> {
                 .json
                 .get(j as usize)
                 .map_or(LinkValue::Null, LinkValue::Json),
-            Slot::Proxy(p) => LinkValue::Ref(self.resolve_proxy(p)?),
+            Slot::Proxy(p) => {
+                if self
+                    .metamodel
+                    .feature_info(feature)
+                    .is_some_and(|info| !info.resolves_proxies)
+                {
+                    let Some(ProxyState::Resolved(target)) =
+                        self.states.borrow().get(p as usize).copied()
+                    else {
+                        return Err(LinkError::Unresolved);
+                    };
+                    LinkValue::Ref(target)
+                } else {
+                    LinkValue::Ref(self.resolve_proxy(p)?)
+                }
+            }
         })
     }
     /// Resolve one recorded reference once and remember the outcome.
@@ -932,7 +1132,7 @@ impl<'a> LinkView<'a> {
         let feature = || self.metamodel.feature_name(record.feature).to_owned();
         match state {
             ProxyState::Resolved(target) => return Ok(target),
-            ProxyState::Failed => return Err(LinkError::Unresolved),
+            ProxyState::Unresolved | ProxyState::Failed => return Err(LinkError::Unresolved),
             ProxyState::Active => {
                 self.problems.borrow_mut().push(Violation::ReferenceCycle {
                     object: object(),
@@ -945,20 +1145,28 @@ impl<'a> LinkView<'a> {
         }
         self.set_state(index, ProxyState::Active);
         // No RefCell borrow is held across the call: resolvers re-enter the view.
-        let outcome = self
-            .resolver
-            .resolve(self, record.owner, record.feature, spelling);
+        let outcome = self.resolver.resolve_occurrence(LinkOccurrence {
+            view: self,
+            proxy,
+            owner: record.owner,
+            feature: record.feature,
+            spelling,
+        });
         let next = match outcome {
             Ok(Some(target)) if target.index() < self.data.headers.len() => {
                 ProxyState::Resolved(target)
             }
-            Ok(_) => {
+            Ok(target) => {
                 self.problems.borrow_mut().push(Violation::Unresolved {
                     object: object(),
                     feature: feature(),
                     spelling: spelling.to_owned(),
                 });
-                ProxyState::Failed
+                if target.is_none() {
+                    ProxyState::Unresolved
+                } else {
+                    ProxyState::Failed
+                }
             }
             Err(error) => {
                 self.problems.borrow_mut().push(Violation::Resolver(format!(
@@ -1259,6 +1467,27 @@ impl Model {
     pub fn prepared(&self) -> usize {
         self.prepared
     }
+    /// Borrow an indexed view of the validated, immutable model for source reads.
+    /// Keep caches of model observations inside this view's lifetime.
+    pub fn with_read_view<T>(&self, read: impl FnOnce(&LinkView<'_>) -> T) -> T {
+        let none = |_: &LinkView<'_>, _: ObjId, _: FeatureId, _: &str| Ok(None);
+        let view = LinkView::new(
+            &self.metamodel,
+            &self.data,
+            &none,
+            Some(Prepared {
+                count: self.data.headers.len(),
+                touched: None,
+                // This load may have given some of the earlier roots containers.
+                facts: self
+                    .base
+                    .as_deref()
+                    .map(|facts| (facts, self.prepared, false)),
+            }),
+        );
+        read(&view)
+    }
+
     /// Run `validators` over the objects this load added (those at or after
     /// `prepared()`), in object order; each object's issues are in rule
     /// order. A rule that fails is reported as an error issue with the code
@@ -1268,43 +1497,28 @@ impl Model {
         if validators.is_empty() {
             return found;
         }
-        let none = |_: &LinkView<'_>, _: ObjId, _: FeatureId, _: &str| Ok(None);
-        // Every header of a validated model records its container. The
-        // prepared model's roots may be read if a load computed them, never
-        // computed here: this load may have given its roots containers.
-        let view = LinkView::new(
-            &self.metamodel,
-            &self.data,
-            &none,
-            Some(Prepared {
-                count: self.data.headers.len(),
-                touched: None,
-                facts: self
-                    .base
-                    .as_deref()
-                    .map(|facts| (facts, self.prepared, false)),
-            }),
-        );
-        for index in self.prepared..self.data.headers.len() {
-            let object = ObjId(index as u32);
-            match validators.issues(&view, object) {
-                Ok(issues) => found.extend(
-                    issues
-                        .into_iter()
-                        .map(|issue| ObjectIssue { object, issue }),
-                ),
-                Err(error) => found.push(ObjectIssue {
-                    object,
-                    issue: Issue {
-                        severity: Severity::Error,
-                        code: INTERNAL_VALIDATION.to_owned(),
-                        message: format!("validation failed: {error}"),
-                        feature: None,
-                        rule: None,
-                    },
-                }),
+        self.with_read_view(|view| {
+            for index in self.prepared..self.data.headers.len() {
+                let object = ObjId(index as u32);
+                match validators.issues(view, object) {
+                    Ok(issues) => found.extend(
+                        issues
+                            .into_iter()
+                            .map(|issue| ObjectIssue { object, issue }),
+                    ),
+                    Err(error) => found.push(ObjectIssue {
+                        object,
+                        issue: Issue {
+                            severity: Severity::Error,
+                            code: INTERNAL_VALIDATION.to_owned(),
+                            message: format!("validation failed: {error}"),
+                            feature: None,
+                            rule: None,
+                        },
+                    }),
+                }
             }
-        }
+        });
         found
     }
 }
@@ -1374,6 +1588,21 @@ pub trait Resolver {
         feature: FeatureId,
         spelling: &str,
     ) -> Result<Option<ObjId>, FrozenError>;
+
+    /// Resolve an individual proxy. The default uses its display spelling,
+    /// preserving existing resolver behavior. Override this method to use
+    /// the position within the owning feature to recover exact source data.
+    fn resolve_occurrence(
+        &self,
+        occurrence: LinkOccurrence<'_, '_>,
+    ) -> Result<Option<ObjId>, FrozenError> {
+        self.resolve(
+            occurrence.view(),
+            occurrence.owner,
+            occurrence.feature,
+            occurrence.spelling,
+        )
+    }
 }
 impl<F> Resolver for F
 where

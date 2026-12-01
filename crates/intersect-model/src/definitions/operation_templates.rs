@@ -78,7 +78,7 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
         observation: &InvocationContext<'_>,
     ) -> Result<(), PreparationError> {
         let Some(template) = &retained.template else {
-            self.operation_signature_observed(&retained.operation, observation)?;
+            self.operation_signature_observed(&retained.operation, observation, false)?;
             return Ok(());
         };
         let operation = &retained.operation;
@@ -250,7 +250,7 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
         if expected != *operation {
             return Err("Operation template types differ from schema projection".into());
         }
-        self.validate_operation_structure_observed(operation, true, observation)
+        self.validate_operation_structure_observed(operation, true, observation, false)
     }
 
     pub(crate) fn canonical_operation_target(

@@ -345,7 +345,7 @@ fn computed_set_state(
     }
 }
 
-pub(super) fn validate_computed_value(
+pub(crate) fn validate_computed_value(
     store: &dyn ModelRead,
     schema: &Schema,
     class: &str,
@@ -408,6 +408,7 @@ fn validate_computed_atoms(
                 return Err(format!("Missing computed reference target {target}"));
             }
         } else {
+            validate_written_attribute_member(schema, field, atom)?;
             schema.validate_runtime_attribute(class, field, atom, conversions)?;
         }
     }

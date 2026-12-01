@@ -55,6 +55,7 @@ pub struct FeatureInfo {
     pub unique: bool,
     pub ordered: bool,
     pub derived: bool,
+    pub(super) resolves_proxies: bool,
     /// Index into `Metamodel::definitions`; the original schema payload.
     pub(super) definition: u32,
 }
@@ -179,6 +180,9 @@ impl Metamodel {
                             unique: f.unique,
                             ordered: f.ordered,
                             derived: f.derived,
+                            resolves_proxies: !schema.classes[member.owner]
+                                .non_resolving_references
+                                .contains(&f.name),
                             definition: u32::try_from(definitions.len())
                                 .map_err(|_| FrozenError::Capacity("feature definitions"))?,
                         });

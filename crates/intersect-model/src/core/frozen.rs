@@ -34,8 +34,8 @@ mod validate;
 
 pub use builder::{
     ById, ByName, DefaultItem, Defaults, INTERNAL_VALIDATION, ImplicitObject, ImplicitValue,
-    Implicits, Issue, LinkError, LinkValue, LinkView, LinkedModel, ModelBuilder, ObjectIssue,
-    Resolver, Severity, Validators,
+    Implicits, Issue, LinkError, LinkOccurrence, LinkValue, LinkView, LinkedModel, ModelBuilder,
+    ObjectIssue, Resolver, Severity, Validators,
 };
 pub use intern::Sym;
 pub use interop::ImportError;

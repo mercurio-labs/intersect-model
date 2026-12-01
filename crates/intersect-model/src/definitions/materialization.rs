@@ -943,6 +943,17 @@ impl<'a, 'source, P: AlternativeStorage> FeatureDomainPreparation<'a, 'source, P
                 std::mem::take(&mut self.progress.reference_selection),
             );
             scan.observe_membership = self.progress.observe_membership;
+            let exact_descriptor = lexical_target.as_deref() == Some(CLASS_DESCRIPTOR_TARGET);
+            if exact_descriptor {
+                observation.string(CLASS_DESCRIPTOR_TARGET.len(), &field.opening.source)?;
+                observation.reserve(128, &field.opening.source)?;
+                scan.alternatives.insert(self.storage.attribute(
+                    CLASS_DESCRIPTOR_TARGET.to_owned(),
+                    observation,
+                    &field.opening.source,
+                )?);
+                scan.next_candidate = self.attribute_candidates.len();
+            }
             let bitmap = if domain.reference && P::SHARE_REFERENCE_ARRAYS {
                 match self.nominal {
                     Some(index) => index.start_selection(&admission, observation)?,
@@ -968,7 +979,11 @@ impl<'a, 'source, P: AlternativeStorage> FeatureDomainPreparation<'a, 'source, P
                 lexical_target,
                 scan,
             });
-            self.progress.phase = FeaturePreparationPhase::Scan;
+            self.progress.phase = if exact_descriptor {
+                FeaturePreparationPhase::Publish
+            } else {
+                FeaturePreparationPhase::Scan
+            };
             return Ok(false);
         }
         let possible = if domain.reference {
@@ -1392,6 +1407,12 @@ struct ClassSelection {
         BTreeMap<DeclarationId, crate::definitions::generic_resolution::SpecializedMember>,
     >,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenFeature {
+    Reference,
+    Attribute,
+    ClassDescriptor,
+}
 // Current-attempt class lowering retains its complete source reports and output
 // package. Source checking/projection use the same routines and fresh observer.
 struct ClassPreparation<'source> {
@@ -1423,7 +1444,11 @@ impl<'source> ClassPreparation<'source> {
             failed: false,
         }
     }
-    fn advance(&mut self, context: &mut Context<'source, '_>) -> Result<bool, ImportError> {
+    fn advance(
+        &mut self,
+        context: &mut Context<'source, '_>,
+        conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    ) -> Result<bool, ImportError> {
         if self.failed {
             return Err(self.root.error("Class preparation has failed"));
         }
@@ -1433,31 +1458,41 @@ impl<'source> ClassPreparation<'source> {
         let result = context
             .observation
             .work(0, &self.root.opening.source)
-            .and_then(|()| self.advance_inner(context));
+            .and_then(|()| self.advance_inner(context, conversions));
         if result.is_err() {
             self.failed = true;
         }
         result
     }
-    fn advance_inner(&mut self, context: &mut Context<'source, '_>) -> Result<bool, ImportError> {
+    fn advance_inner(
+        &mut self,
+        context: &mut Context<'source, '_>,
+        conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    ) -> Result<bool, ImportError> {
         let Some((name, report)) = self.reports.next() else {
             self.complete = true;
             return Ok(true);
         };
         let observation = context.observation;
-        context.state.open_features = report
-            .feature_domains
-            .iter()
-            .filter(|domain| {
-                domain.projection.storage_owner.expression() == report.receiver.expression()
-            })
-            .map(|domain| {
-                (
-                    domain.projection.source.declaration.clone(),
-                    domain.reference,
-                )
-            })
-            .collect();
+        context.state.open_features.clear();
+        for domain in report.feature_domains.iter().filter(|domain| {
+            domain.projection.storage_owner.expression() == report.receiver.expression()
+        }) {
+            let target = if domain.reference {
+                OpenFeature::Reference
+            } else if selected_erased_class_descriptor(domain.expression, conversions)
+                .map_err(|e| self.root.error(e))?
+                .is_some()
+            {
+                OpenFeature::ClassDescriptor
+            } else {
+                OpenFeature::Attribute
+            };
+            context
+                .state
+                .open_features
+                .insert(domain.projection.source.declaration.clone(), target);
+        }
         let expression = report.receiver.expression();
         let id = definition_id(expression).ok_or_else(|| self.root.error("Missing classifier"))?;
         let mut node = context.xml(id)?;
@@ -1597,10 +1632,11 @@ struct MaterializationContext<'a> {
     source_inventory:
         Option<Box<crate::definitions::generic_resolution::SourceInventoryPreparation<'a>>>,
     reuse_compiler_type_inputs: bool,
+    unconverted_datatypes: super::UnconvertedDatatypes,
     pending_revision: Option<Box<PendingRevisionPublication<'a>>>,
     progress: AssemblyProgress<'a>,
     readonly_xml: std::cell::RefCell<BTreeMap<DeclarationId, std::rc::Rc<Xml>>>,
-    open_features: BTreeMap<DeclarationId, bool>,
+    open_features: BTreeMap<DeclarationId, OpenFeature>,
     reference_top: Option<DeclarationId>,
     bundle: &'a DefinitionBundle,
     resolver: &'a Resolver,
@@ -1988,8 +2024,8 @@ impl Context<'_, '_> {
         }
         for signature in signatures.iter().filter(|s| s.owner == node.declaration) {
             let mut targets = Vec::new();
-            if let Some(reference) = self.state.open_features.get(&node.declaration) {
-                if *reference {
+            if let Some(open) = self.state.open_features.get(&node.declaration) {
+                if *open == OpenFeature::Reference {
                     for ty in &signature.specialized {
                         let erased =
                             self.runtime_type(ty, &node.opening.source, |e| node.unsupported(e))?;
@@ -2013,6 +2049,8 @@ impl Context<'_, '_> {
                             ));
                         }
                     }
+                } else if *open == OpenFeature::ClassDescriptor {
+                    targets.push(format!("#//{CLASS_DESCRIPTOR_TARGET}"));
                 } else {
                     targets.push("#//__runtime_open_attribute".to_owned());
                 }
@@ -2263,7 +2301,15 @@ fn runtime_attribute_target(
     }
     let id = definition_id(ty.expression())
         .ok_or_else(|| field.error("Missing attribute candidate declaration"))?;
-    let datatype = lower_datatype_observed(&context.xml(id)?, Some(context.observation))?;
+    let descriptor = class_descriptor_datatype().map_err(|e| field.error(e))?;
+    let datatype = if descriptor.declaration() == id {
+        context
+            .observation
+            .serialized(descriptor, &field.opening.source)?;
+        descriptor.clone()
+    } else {
+        lower_datatype_observed(&context.xml(id)?, Some(context.observation))?
+    };
     let target = key(ty);
     context
         .state
@@ -2272,13 +2318,50 @@ fn runtime_attribute_target(
     context.state.datatypes.insert(target.clone(), datatype);
     Ok(format!("#//{target}"))
 }
+fn selected_erased_class_descriptor(
+    expression: &Type,
+    conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+) -> Result<Option<&'static crate::definitions::datatypes::Datatype>, String> {
+    let descriptor = erased_class_descriptor(expression)?;
+    match (descriptor, conversions) {
+        (Some(datatype), Some(registry)) if registry.contains_datatype(datatype) => {
+            let contract = registry.require(datatype)?;
+            Ok(
+                (contract.provider.name == "ecore.class" && contract.provider.version == "1")
+                    .then_some(datatype),
+            )
+        }
+        _ => Ok(None),
+    }
+}
 fn runtime_attribute_default(
     context: &mut Context<'_, '_>,
     domain: crate::definitions::generic_resolution::RuntimeDomainRef<'_>,
     conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
 ) -> Result<(Value, Option<String>), ImportError> {
     let mut field = context.xml(domain.projection.source.declaration)?;
-    if context
+    let selected_descriptor = selected_erased_class_descriptor(domain.expression, conversions)
+        .map_err(|e| field.error(e))?;
+    let target = if let Some(datatype) = selected_descriptor {
+        if !context
+            .state
+            .datatypes
+            .contains_key(CLASS_DESCRIPTOR_TARGET)
+        {
+            context
+                .observation
+                .string(CLASS_DESCRIPTOR_TARGET.len(), &field.opening.source)?;
+            context
+                .observation
+                .serialized(datatype, &field.opening.source)?;
+            context.observation.reserve(128, &field.opening.source)?;
+            context
+                .state
+                .datatypes
+                .insert(CLASS_DESCRIPTOR_TARGET.to_owned(), datatype.clone());
+        }
+        format!("#//{CLASS_DESCRIPTOR_TARGET}")
+    } else if context
         .observation
         .preparation(&field.opening.source, |observation| {
             domain.erasure.has_raw_observed(observation)
@@ -2299,8 +2382,9 @@ fn runtime_attribute_default(
             },
             None,
         ));
-    }
-    let target = runtime_attribute_target(context, domain.erasure, &field)?;
+    } else {
+        runtime_attribute_target(context, domain.erasure, &field)?
+    };
     field.attrs.insert("eType".into(), target.clone());
     field
         .children
@@ -2435,6 +2519,7 @@ fn materialize_context_with_inputs_observed(
         parsed,
         &mut OwnedAlternatives,
         observation,
+        super::UnconvertedDatatypes::Strict,
     )
 }
 fn materialize_context_with_storage_observed<P: AlternativeStorage>(
@@ -2444,6 +2529,7 @@ fn materialize_context_with_storage_observed<P: AlternativeStorage>(
     parsed: Option<ResourceSet>,
     storage: &mut P,
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
+    unconverted_datatypes: super::UnconvertedDatatypes,
 ) -> Result<crate::definitions::schema::SchemaRepresentation<P::Target>, ImportError> {
     let InitializedMaterialization {
         resolver,
@@ -2451,6 +2537,7 @@ fn materialize_context_with_storage_observed<P: AlternativeStorage>(
         fallback,
     } = initialize_materialization::<P>(bundle, requested, conversions, parsed, observation)?;
     let mut state = new_materialization_context(bundle, &resolver, observation)?;
+    state.unconverted_datatypes = unconverted_datatypes;
     materialize_prepared_context(
         &mut state,
         inventory,
@@ -2549,6 +2636,7 @@ fn new_materialization_context<'source>(
     Ok(MaterializationContext {
         source_inventory: None,
         reuse_compiler_type_inputs: false,
+        unconverted_datatypes: super::UnconvertedDatatypes::Strict,
         pending_revision: None,
         progress: AssemblyProgress::Empty,
         readonly_xml: Default::default(),
@@ -2848,6 +2936,7 @@ fn begin_classed_publication<'source, A: crate::definitions::schema::RuntimeAlte
     let output_inputs = Some((
         revision,
         SchemaLoweringPolicy {
+            unconverted_datatypes: context.state.unconverted_datatypes,
             validate_projected_operations: false,
             move_feature_declarations: context.state.reuse_compiler_type_inputs,
             constructor_contracts: resolver.consumed_constructor_contracts(),
@@ -2972,10 +3061,11 @@ impl<'source, A: crate::definitions::schema::RuntimeAlternative>
                     self.validated = true;
                 }
             } else {
-                let schema = self
+                let mut schema = self
                     .lowered
                     .take()
                     .ok_or_else(|| self.root.error("Missing lowered schema"))?;
+                schema.instantiations = std::mem::take(&mut self.instantiations);
                 self.validation = Some(Box::new(FrozenLoweredSchema::begin(
                     schema,
                     &self.root,
@@ -3005,7 +3095,7 @@ fn finish_prepared_classed_publication<
         root,
         inventory,
         selections,
-        instantiations,
+        instantiations: _,
         raw_reference_bounds,
         runtime_warnings,
         operation_templates,
@@ -3062,7 +3152,6 @@ fn finish_prepared_classed_publication<
         .map_err(|e| root.error(e.message))?;
     }
     schema.declarations = std::mem::take(&mut state.declarations);
-    schema.instantiations = instantiations;
     schema.raw_reference_bounds = raw_reference_bounds;
     schema.runtime_feature_domains = runtime_feature_domains;
     schema.runtime_warnings = runtime_warnings;
@@ -3559,7 +3648,7 @@ impl OwnedMaterializationPreparation {
                 )
             })?;
             let mut context = Context { state, observation };
-            let result = preparation.advance(&mut context);
+            let result = preparation.advance(&mut context, conversions);
             context.state.set_class(preparation);
             result
         });
@@ -4598,6 +4687,7 @@ pub(super) fn materialize_structure_selection_with_limits(
     imports: Option<resource_compiler::DeclarationSelection<'_>>,
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
     limits: crate::definitions::ecore::ParseLimits,
+    allow_deferred_opaque_attributes: bool,
 ) -> Result<Schema, ImportError> {
     let resources = resource_compiler::selected_context_with_cursor_policy(
         selected.bundle,
@@ -4607,7 +4697,7 @@ pub(super) fn materialize_structure_selection_with_limits(
         limits,
         false,
     )?;
-    let selection = finish_materialization_input_selection(
+    let mut selection = finish_materialization_input_selection(
         selected.bundle,
         selected.entry,
         resources,
@@ -4615,6 +4705,7 @@ pub(super) fn materialize_structure_selection_with_limits(
         imports,
         true,
     )?;
+    selection.allow_deferred_opaque_attributes = allow_deferred_opaque_attributes;
     materialize_selected_with_storage(
         selected.bundle,
         selected.entry,
@@ -4908,6 +4999,11 @@ fn materialize_selected_with_storage<P: AlternativeStorage>(
         selection.resources,
         storage,
         observation,
+        if selection.allow_deferred_opaque_attributes {
+            super::UnconvertedDatatypes::DeferredAttributes
+        } else {
+            super::UnconvertedDatatypes::Package
+        },
     )?;
     finish_materialization_selection(
         &mut schema,
@@ -4919,6 +5015,7 @@ fn materialize_selected_with_storage<P: AlternativeStorage>(
     Ok(schema)
 }
 struct SelectedMaterialization {
+    allow_deferred_opaque_attributes: bool,
     root: Xml,
     resources: Option<ResourceSet>,
     subset: Option<DefinitionBundle>,
@@ -5022,6 +5119,7 @@ fn finish_materialization_input_selection(
     }
     if complete_selection {
         Ok(SelectedMaterialization {
+            allow_deferred_opaque_attributes: false,
             root,
             resources: Some(resources),
             subset: None,
@@ -5055,6 +5153,7 @@ fn finish_materialization_input_selection(
             resources.retain_selected_observed(&reachable, observation)?;
         }
         Ok(SelectedMaterialization {
+            allow_deferred_opaque_attributes: false,
             root,
             resources: reuse_subset.then_some(resources),
             subset: Some(selected),
@@ -5546,6 +5645,7 @@ mod readonly_xml_controls {
         MaterializationContext {
             source_inventory: None,
             reuse_compiler_type_inputs: false,
+            unconverted_datatypes: super::UnconvertedDatatypes::Strict,
             pending_revision: None,
             progress: AssemblyProgress::Empty,
             readonly_xml: Default::default(),
@@ -6380,4 +6480,135 @@ fn source_decoder_complete_real_layout_first_checkpoint() {
         "SOURCE_DECODER_REAL_LAYOUT {}",
         serde_json::json!({"decoder":decoder,"generic_input_projection_agreement":entry,"type_expression":type_expression,"inventory_plus128":inventory,"inner_plus128":inner,"public_plus128":public})
     );
+}
+
+#[cfg(test)]
+mod unbound_transient_tests {
+    use super::*;
+    use crate::{
+        core::api::{BasicModel, ModelEdit},
+        definitions::ecore::ParseLimits,
+    };
+
+    #[test]
+    fn operation_only_datatypes_do_not_require_a_value_codec() {
+        use crate::definitions::operations::TypeTarget;
+
+        let materialize = |attribute| {
+            let source = DefinitionSource::new(
+                "memory:/operation-only.rcore",
+                SourceKind::Rcore,
+                format!(
+                    r#"rcore 1; package signatures version "1";
+                    metamodel "urn:operation-only" prefix o {{
+                        datatype Token instanceClass "example.Opaque" {{}}
+                        class Root {{
+                            op echo(value: Token [0,1]) -> Token [0,1];
+                            {attribute}
+                        }}
+                    }}"#
+                ),
+            );
+            let entry = source.id.clone();
+            let bundle = DefinitionBundle {
+                version: 1,
+                sources: vec![source],
+                namespaces: vec![],
+            };
+            let root = RuntimeType::new(Type::Classifier {
+                declaration: ResourceSet::new(&bundle)
+                    .unwrap()
+                    .resolve(&entry, "#//Root")
+                    .unwrap(),
+                arguments: vec![],
+                raw: false,
+            })
+            .unwrap();
+            materialize_runtime_bundle_with_limits(
+                &bundle,
+                &entry,
+                "urn:operation-only",
+                std::slice::from_ref(&root),
+                None,
+                ParseLimits::default(),
+            )
+        };
+        let schema = materialize("").unwrap();
+        let class = schema.language_class_key("Root").unwrap();
+        let operation = &schema.classes[class].operations[0];
+        assert!(schema.operation_signature(operation).is_ok());
+        let Some(TypeTarget::Datatype(target)) = &operation.result.target else {
+            panic!("Expected a retained datatype result");
+        };
+        assert_eq!(schema.datatypes[target].name(), "Token");
+        assert!(schema.conversion_contracts.is_empty());
+        assert!(
+            schema
+                .operation_parameter_type(operation.result.target.as_ref().unwrap())
+                .is_err()
+        );
+        assert!(materialize("attr stored: Token [0,1];").is_err());
+    }
+
+    #[test]
+    fn package_materialization_preserves_absent_transient_opaque_values() {
+        let materialize = |cardinality: &str, modifiers: &str| {
+            let source = DefinitionSource::new(
+                "memory:transient.rcore",
+                SourceKind::Rcore,
+                format!(
+                    r#"rcore 1; package transientModel version "1";
+                    metamodel "urn:transient" prefix tm {{
+                        datatype Token instanceClass "example.Token" nonserializable {{}}
+                        class Root {{ attr token: Token {cardinality} {modifiers}; }}
+                    }}"#
+                ),
+            );
+            let entry = source.id.clone();
+            let bundle = DefinitionBundle {
+                version: 1,
+                sources: vec![source],
+                namespaces: vec![],
+            };
+            let declaration = ResourceSet::new(&bundle)
+                .unwrap()
+                .resolve(&entry, "#//Root")
+                .unwrap();
+            let root = RuntimeType::new(Type::Classifier {
+                declaration,
+                arguments: vec![],
+                raw: false,
+            })
+            .unwrap();
+            materialize_runtime_bundle_with_limits(
+                &bundle,
+                &entry,
+                "urn:transient",
+                std::slice::from_ref(&root),
+                None,
+                ParseLimits::default(),
+            )
+            .map(|schema| (schema, root))
+        };
+
+        let (schema, root) = materialize("[0,1]", "transient").unwrap();
+        let class = schema.class_key_for_type(&root).unwrap().to_owned();
+        let field = &schema.classes[&class].features["token"];
+        assert!(field.default.is_null() && field.transient);
+        assert!(schema.conversion_contracts.is_empty());
+        let mut model = BasicModel::new(schema).unwrap();
+        model.create("root", &class, "memory:root").unwrap();
+        model.validate().unwrap();
+        assert!(
+            model
+                .set("root", "token", serde_json::json!("value"))
+                .is_err()
+        );
+        model.validate().unwrap();
+
+        assert!(materialize("[0,1]", "").is_err());
+        assert!(materialize("[1,1]", "transient").is_err());
+        assert!(materialize("[0,*]", "transient").is_err());
+        assert!(materialize("[0,1]", r#"transient default "value""#).is_err());
+    }
 }

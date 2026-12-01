@@ -164,7 +164,7 @@ impl<'source, A: crate::definitions::schema::RuntimeAlternative>
                 let mut preparation = state
                     .take_class()
                     .ok_or_else(|| invalid(fallback, "Missing class preparation"))?;
-                let result = preparation.advance(&mut Context { state, observation });
+                let result = preparation.advance(&mut Context { state, observation }, conversions);
                 state.set_class(preparation);
                 if result? {
                     self.phase = Phase::PublicationBegin;

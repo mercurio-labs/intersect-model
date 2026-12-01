@@ -1,4 +1,5 @@
 //! Language-owned sample converter proving the shared custom conversion path.
+pub use crate::java_object_conversion::box_ecore_scalar;
 use intersect_model::definitions::conversion::{ConversionContract, ConversionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -456,6 +457,16 @@ fn build_provider(
                 enumerations,
             )?)
         }
+        "ecore.java-object-scalar" => {
+            let standard =
+                intersect_model::definitions::compiler::standard_datatype("EJavaObject")?;
+            if datatype.declaration() != standard.declaration() {
+                return Err("Java object scalar provider requires the pinned EJavaObject".into());
+            }
+            Box::new(crate::java_object_conversion::JavaObjectScalarConverter(
+                contract.clone(),
+            ))
+        }
         "ecore.class" => {
             if datatype.instance_class_name() != Some("java.lang.Class")
                 || datatype
@@ -611,6 +622,7 @@ fn provider_datatype(
             | "java.list"
             | "java.collection"
             | "ecore.class"
+            | "ecore.java-object-scalar"
             | "ecore.enumerator"
             | "ecore.invocation-error"
             | "ecore.diagnostic-chain"

@@ -312,6 +312,23 @@ fn text_primitives_agree_on_both_executors() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn signed_division_and_remainder_agree_on_both_executors() -> Result<(), String> {
+    let source = BY_HEX_IDENTITY.replace(
+        "t.name == spelling",
+        "t.name == spelling && -7 / 2 == -3 && -7 % 2 == -1",
+    );
+    let f = fixture(&source)?;
+    let b = build(&f, false)?;
+    let scopes = RcoreScopes::new(b.metamodel(), &f.bundle, &f.scopes)
+        .map_err(err)?
+        .with_execution(Execution::Shadow);
+    b.link(&scopes).map_err(err)?.validate().map_err(err)?;
+    let stats = scopes.stats();
+    assert_eq!((stats.fast, stats.deferred), (1, 0));
+    Ok(())
+}
+
 /// `distinct` and a helper called repeatedly with the same arguments (which
 /// the direct executor answers from its per-run memo) on both executors.
 const DISTINCT_REPEATED: &str = r#"

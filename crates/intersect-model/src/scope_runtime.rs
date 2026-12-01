@@ -53,6 +53,18 @@ pub enum ScopePage {
 pub trait ScopeRead {
     fn check(&self, observation: &InvocationContext<'_>) -> Result<(), String>;
     fn class(&self, object: &str, observation: &InvocationContext<'_>) -> Result<String, String>;
+    /// Whether an admitted handle belongs to an unresolved target in this view.
+    fn is_unresolved(&self, _: &str, _: &InvocationContext<'_>) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Source URI from the same read capability that admitted the object.
+    fn resource<'a>(
+        &'a self,
+        _: &str,
+        _: &InvocationContext<'_>,
+    ) -> Result<Option<&'a str>, String> {
+        Ok(None)
+    }
     fn singular(
         &self,
         object: &str,
@@ -371,6 +383,31 @@ impl<'schema> Authority<'schema, '_> {
 impl BorrowedInputAuthority for Authority<'_, '_> {
     fn source_scope(&self) -> bool {
         true
+    }
+    fn direct_unresolved(
+        &self,
+        object: &str,
+        observation: &InvocationContext<'_>,
+    ) -> Result<bool, String> {
+        self.check(observation)?;
+        observation.work(1)?;
+        let unresolved = self.read.is_unresolved(object, observation)?;
+        self.check(observation)?;
+        Ok(unresolved)
+    }
+    fn direct_resource(
+        &self,
+        object: &str,
+        observation: &InvocationContext<'_>,
+    ) -> Result<Option<String>, String> {
+        self.check(observation)?;
+        let uri = self.read.resource(object, observation)?;
+        if let Some(uri) = uri {
+            observation.work(uri.len().div_ceil(64))?;
+            observation.retain_storage(uri.len())?;
+        }
+        self.check(observation)?;
+        Ok(uri.map(str::to_owned))
     }
     fn direct_ownership(
         &self,

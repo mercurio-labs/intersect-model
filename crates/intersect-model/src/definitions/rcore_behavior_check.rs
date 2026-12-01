@@ -116,7 +116,8 @@ pub(crate) fn check_with_store(
     limits: crate::definitions::ecore::ParseLimits,
     store: Option<&super::model_types::RuntimeSchemaStore>,
 ) -> Result<(TypeReport, crate::definitions::resources::ResourceSet), Vec<SyntaxDiagnostic>> {
-    let (signatures, resources) = signatures::index_with_resources(bundle, entry, limits)?;
+    let (signatures, resources) =
+        signatures::index_with_resources(bundle, entry, limits, conversions)?;
     check_prepared(bundle, conversions, limits, signatures, resources, store)
 }
 
@@ -2255,7 +2256,7 @@ impl Checker<'_, '_> {
                             format!("{name} requires a String")
                         });
                     }
-                    return self.scalar(Scalar::String);
+                    return self.scalar(op.result());
                 }
                 if let Some(Target::Builtin { name, .. }) = self.target(callee)
                     && name == "split"

@@ -513,6 +513,22 @@ impl ResourceSet {
             if ambiguous {
                 return Err(fail(format!("Ambiguous resource revision: {address}")));
             }
+            // Upstream Ecore documents also address the installed library
+            // by its workspace URI. Use the exact declared source only after
+            // checking for a resource mounted at that address.
+            if selected.is_none()
+                && address == "platform:/resource/org.eclipse.emf.ecore/model/Ecore.ecore"
+            {
+                let standard = crate::definitions::compiler::standard_datatype_source_id();
+                if self.resources.get(standard).is_some_and(|resource| {
+                    crate::definitions::compiler::is_pinned_standard_ecore(
+                        &resource.document.source,
+                    )
+                }) && allowed(standard)?
+                {
+                    selected = Some(standard);
+                }
+            }
             match selected {
                 Some(id) => {
                     observation.serialized(id, from)?;
@@ -582,9 +598,9 @@ impl ResourceSet {
         if segments.is_empty() {
             return Ok(current);
         }
-        for segment in segments.split('/') {
+        for raw_segment in segments.split('/') {
             observation.work(1, source)?;
-            let segment = decode_segment(segment, source, observation)?;
+            let segment = decode_segment(raw_segment, source, observation)?;
             for _ in &current.path {
                 observation.work(1, source)?;
             }
@@ -608,39 +624,129 @@ impl ResourceSet {
                 }
                 found.ok_or_else(|| fail(format!("Missing structural fragment {segment}")))?
             } else {
-                let mut selected = None;
-                let mut ambiguous = false;
-                for (index, child) in node.children.iter().enumerate() {
-                    observation.work(1, source)?;
-                    if child.name.namespace.is_none()
-                        && attr_observed(child, None, "name", observation)?
-                            == Some(segment.as_str())
-                    {
-                        ambiguous |= selected.is_some();
-                        selected = Some(index);
-                    }
-                }
-                if ambiguous {
-                    return Err(fail(format!(
-                        "Ambiguous named fragment {segment} in {}",
-                        source.uri
-                    )));
-                }
-                match selected {
-                    Some(index) => index,
-                    None => {
-                        return Err(fail(format!(
+                // A percent-escaped dot is part of the name.
+                let (name, ordinal) = raw_segment
+                    .rsplit_once('.')
+                    .and_then(|(_, suffix)| suffix.parse::<i32>().ok())
+                    .zip(segment.rsplit_once('.'))
+                    .map_or((segment.as_str(), None), |(ordinal, (name, _))| {
+                        (name, Some(ordinal))
+                    });
+                named_fragment_index(node, name, ordinal, source, observation)?.ok_or_else(
+                    || {
+                        fail(format!(
                             "Missing named fragment {segment} in {}",
                             source.uri
-                        )));
-                    }
-                }
+                        ))
+                    },
+                )?
             };
             observation.reserve(32, source)?;
             current.path.push(index);
         }
         Ok(current)
     }
+}
+
+fn named_fragment_index(
+    node: &Node,
+    name: &str,
+    ordinal: Option<i32>,
+    source: &SourceId,
+    observation: &ParserObservation<'_, '_>,
+) -> Result<Option<usize>, ImportError> {
+    let matches = |child: &Node| -> Result<bool, ImportError> {
+        Ok(child.name.namespace.is_none()
+            && attr_observed(child, None, "name", observation)? == Some(name))
+    };
+    // EMF lists type parameters, operations and structural features in that
+    // order, with each containment list in declaration order.
+    let group = |child: &Node| match child.name.local.as_str() {
+        "eTypeParameters" => 0,
+        "eOperations" => 1,
+        _ => 2,
+    };
+    let mut counts = [0; 3];
+    let mut first = [None; 3];
+    for (index, child) in node.children.iter().enumerate() {
+        observation.work(1, source)?;
+        if matches(child)? {
+            let group = group(child);
+            counts[group] += 1;
+            first[group].get_or_insert(index);
+        }
+    }
+    let ordinal_value = ordinal.unwrap_or(0);
+    let Ok(mut remaining) = usize::try_from(ordinal_value) else {
+        return Ok(None);
+    };
+    if ordinal.is_none() && counts[1] == 0 && counts.iter().sum::<usize>() > 1 {
+        return Err(resolution_error(
+            source,
+            format!("Ambiguous named fragment {name} in {}", source.uri),
+        ));
+    }
+    for (selected_group, count) in counts.into_iter().enumerate() {
+        if remaining >= count {
+            remaining -= count;
+            continue;
+        }
+        if remaining == 0 {
+            return Ok(first[selected_group]);
+        }
+        for (index, child) in node.children.iter().enumerate() {
+            observation.work(1, source)?;
+            if group(child) == selected_group && matches(child)? {
+                if remaining == 0 {
+                    return Ok(Some(index));
+                }
+                remaining -= 1;
+            }
+        }
+        break;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+#[test]
+fn named_fragment_occurrences_select_exact_operation_declarations() -> Result<(), String> {
+    use super::bundle::{DefinitionBundle, DefinitionSource, SourceKind};
+
+    let source = DefinitionSource::new(
+        "memory:/overloads.ecore",
+        SourceKind::Ecore,
+        r#"<ecore:EPackage xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" name="example" nsURI="urn:overloads">
+          <eClassifiers xsi:type="ecore:EClass" name="Item">
+            <eOperations name="visit"><eTypeParameters name="Result"/></eOperations>
+            <eOperations name="visit"><eTypeParameters name="Result"/></eOperations>
+            <eOperations name="visit.1"><eTypeParameters name="Result"/></eOperations>
+          </eClassifiers>
+        </ecore:EPackage>"#,
+    );
+    let from = source.id.clone();
+    let bundle = DefinitionBundle {
+        version: 1,
+        sources: vec![source],
+        namespaces: vec![],
+    };
+    let resources = ResourceSet::new(&bundle).map_err(|error| error.to_string())?;
+    for (fragment, ordinal) in [
+        ("visit", 0),
+        ("visit.0", 0),
+        ("visit.1", 1),
+        ("visit%2E1", 2),
+    ] {
+        assert_eq!(
+            resources
+                .resolve(&from, &format!("#//Item/{fragment}/Result"))?
+                .path,
+            vec![0, ordinal, 0],
+        );
+    }
+    assert!(resources.resolve(&from, "#//Item/visit.2/Result").is_err());
+    Ok(())
 }
 
 fn node_at<'a>(root: &'a Node, path: &[usize]) -> Result<&'a Node, String> {
@@ -1238,6 +1344,47 @@ mod shared_resource_tests {
             ],
             sources: vec![a, b],
         }
+    }
+
+    #[test]
+    fn workspace_ecore_address_resolves_only_declared_exact_sources() {
+        use crate::definitions::compiler::standard_datatype_source;
+
+        const ADDRESS: &str = "platform:/resource/org.eclipse.emf.ecore/model/Ecore.ecore";
+        let href = format!("{ADDRESS}#//EString");
+        let mut bundle = fixture();
+        let from = bundle.sources[0].id.clone();
+        let standard = standard_datatype_source();
+        bundle.sources.push(standard.clone());
+        let resolve =
+            |bundle: &DefinitionBundle| ResourceSet::new(bundle).unwrap().resolve(&from, &href);
+        assert!(resolve(&bundle).is_err());
+
+        bundle.sources[0].dependencies.push(standard.id.clone());
+        let selected = ResourceSet::new(&bundle).unwrap();
+        let target = selected.resolve(&from, &href).unwrap();
+        assert_eq!(
+            target,
+            selected
+                .resolve(&from, "http://www.eclipse.org/emf/2002/Ecore#//EString")
+                .unwrap()
+        );
+
+        let mounted = DefinitionSource::new(ADDRESS, SourceKind::Ecore, &standard.text);
+        bundle.sources.push(mounted.clone());
+        assert_eq!(resolve(&bundle).unwrap(), target);
+        bundle.sources[0].dependencies.push(mounted.id.clone());
+        assert_eq!(resolve(&bundle).unwrap().source, mounted.id);
+
+        bundle.sources.pop();
+        let modified = DefinitionSource::new(
+            &standard.id.uri,
+            SourceKind::Ecore,
+            format!("{}\n", standard.text),
+        );
+        bundle.sources[0].dependencies = vec![modified.id.clone()];
+        *bundle.sources.last_mut().unwrap() = modified;
+        assert!(resolve(&bundle).is_err());
     }
 
     struct Meter {

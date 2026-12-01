@@ -43,6 +43,43 @@ fn ok<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|e| panic!("{e}"))
 }
 
+#[test]
+fn class_instance_names_preserve_declarative_identity_and_inheritance() {
+    let source = r#"rcore 1;
+package host_names version "1";
+metamodel "urn:intersect:host-names" prefix h {
+  class Entry instanceClass "java.util.Map$Entry" {
+    attr key: String [0,1];
+  }
+  class Other instanceClass "java.util.Map$Entry" {}
+  class Derived instanceType "example.Missing<java.lang.String>" extends Entry {}
+}"#;
+    let package = ok(intersect_model::compile_rcore_at(
+        "memory:/host-names.rcore",
+        source,
+    ));
+    let schema = package.schema();
+    let entry = key(schema, "Entry");
+    let other = key(schema, "Other");
+    let derived = key(schema, "Derived");
+    assert_ne!(entry, other);
+
+    let mut model = ok(BasicModel::new(schema.clone()));
+    ok(model.create("derived", &derived, R0));
+    ok(model.create("other", &other, R0));
+    ok(model.set_many(&[("derived", "key", json!("alpha"))]));
+    assert!(model.set_many(&[("other", "key", json!("beta"))]).is_err());
+    ok(model.validate());
+    let graph = ok(storage::export(&model.into_store()));
+    let object = graph
+        .elements
+        .iter()
+        .find(|element| element.id == "derived")
+        .unwrap();
+    assert_eq!(object.class, derived);
+    assert_eq!(object.values.get("key"), Some(&json!("alpha")));
+}
+
 /// Identical graph through both engines: names, a link chain, a containment
 /// star, opposite out/incoming, leaves, two resources.
 const N: usize = 40;
@@ -307,6 +344,235 @@ fn violations_agree_with_oracle() {
             "frozen must refuse: {label}"
         );
     }
+}
+
+#[test]
+fn failed_link_view_retains_successful_and_unresolved_items() {
+    let schema = fixture_schema();
+    let mm = Arc::new(ok(Metamodel::freeze(&schema)));
+    let node = mm.class(&key(&schema, "Node")).unwrap();
+    let links = mm.feature(node, "links").unwrap();
+    let buddy = mm.feature(node, "buddy").unwrap();
+    let mut builder = ModelBuilder::new(mm.clone());
+    let source = ok(builder.create("source", node, R0));
+    let target = ok(builder.create("target", node, R1));
+    ok(builder.add_proxy(source, links, "missing"));
+    ok(builder.add_proxy(source, links, "target"));
+    ok(builder.add_proxy(source, links, "missing"));
+    let attempts = std::cell::Cell::new(0);
+    let resolver = |view: &LinkView<'_>, _: ObjId, _: FeatureId, name: &str| {
+        attempts.set(attempts.get() + 1);
+        Ok(view.lookup(name))
+    };
+    let mut observed = false;
+    let failed = builder.link_with_failure_view(&resolver, |view, problems| {
+        observed = true;
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(problems.len(), 2);
+        assert_eq!(view.resource(source), Some(R0));
+        assert_eq!(view.value(source, links), Ok(Some(LinkValue::Many(3))));
+        assert_eq!(view.item(source, links, 0), Err(LinkError::Unresolved));
+        assert_eq!(
+            view.item(source, links, 1),
+            Ok(Some(LinkValue::Ref(target)))
+        );
+        assert_eq!(view.item(source, links, 2), Err(LinkError::Unresolved));
+        assert_eq!(view.item(source, links, 3), Ok(None));
+        assert!(view.value(source, buddy).is_ok());
+        assert_eq!(attempts.get(), 3);
+    });
+    assert!(observed);
+    let Err(Diagnostics(problems)) = failed else {
+        panic!("failed link must still return diagnostics");
+    };
+    assert_eq!(problems.len(), 2);
+    assert!(problems.iter().all(|problem| matches!(problem,
+        Violation::Unresolved { object, feature, spelling }
+            if object == "source" && feature == "links" && spelling == "missing"
+    )));
+
+    let mut clean = ModelBuilder::new(mm);
+    let source = ok(clean.create("source", node, R0));
+    ok(clean.create("target", node, R1));
+    ok(clean.add_proxy(source, links, "target"));
+    let linked = ok(clean.link_with_failure_view(&ById, |_, _| {
+        panic!("successful links must not invoke the failure observer");
+    }));
+    ok(linked.validate());
+}
+
+#[test]
+fn noresolve_references_wait_for_explicit_linking() {
+    let source = SOURCE.replace("ref links: Node [0,*];", "ref links: Node [0,*] noresolve;");
+    let package = ok(intersect_model::compile_rcore_at(
+        "memory:/noresolve.rcore",
+        &source,
+    ));
+    let schema: Schema = ok(serde_json::from_value(ok(serde_json::to_value(
+        package.schema(),
+    ))));
+    let schema = &schema;
+    let node_key = key(schema, "Node");
+    assert!(
+        schema.classes[&node_key]
+            .non_resolving_references
+            .contains("links")
+    );
+    let mut invalid = schema.clone();
+    invalid
+        .classes
+        .get_mut(&node_key)
+        .unwrap()
+        .non_resolving_references
+        .insert("unknown".into());
+    assert!(
+        invalid
+            .validate()
+            .unwrap_err()
+            .contains("Invalid proxy resolution policy")
+    );
+    let mm = Arc::new(ok(Metamodel::freeze(schema)));
+    let node = mm.class(&node_key).unwrap();
+    let buddy = mm.feature(node, "buddy").unwrap();
+    let links = mm.feature(node, "links").unwrap();
+    let name = mm.feature(node, "name").unwrap();
+    let mut builder = ModelBuilder::new(mm);
+    let owner = ok(builder.create("owner", node, R0));
+    let target = ok(builder.create("target", node, R1));
+    ok(builder.add_proxy(owner, buddy, "target"));
+    ok(builder.add_proxy(owner, links, "target"));
+    ok(builder.set_str(owner, name, "owner"));
+    ok(builder.set_str(target, name, "target"));
+    let calls = std::cell::RefCell::new(Vec::new());
+    let resolver = |view: &LinkView<'_>, object, feature, spelling: &str| {
+        calls.borrow_mut().push(feature);
+        if feature == buddy {
+            assert_eq!(view.item(object, links, 0), Err(LinkError::Unresolved));
+            assert_eq!(calls.borrow().as_slice(), [buddy]);
+        } else {
+            assert_eq!(view.value(object, buddy), Ok(Some(LinkValue::Ref(target))));
+        }
+        Ok(view.lookup(spelling))
+    };
+    let linked = ok(builder.link(&resolver));
+    assert_eq!(calls.into_inner(), [buddy, links]);
+    let graph = ok(ok(linked.validate()).to_model());
+    let object = graph
+        .elements
+        .iter()
+        .find(|element| element.id == "owner")
+        .unwrap();
+    assert_eq!(object.values["links"], json!(["target"]));
+    assert_eq!(object.values["buddy"], json!("target"));
+}
+
+#[test]
+fn linked_duplicate_references_require_exact_occurrence_evidence() {
+    use intersect_model::core::storage::ResolvedReferenceOccurrences;
+
+    let schema = fixture_schema();
+    let metamodel = Arc::new(ok(Metamodel::freeze(&schema)));
+    let class = metamodel.class(&key(&schema, "Node")).unwrap();
+    let links = metamodel.feature(class, "links").unwrap();
+    let link = || {
+        let mut builder = ModelBuilder::new(metamodel.clone());
+        let owner = ok(builder.create("owner", class, R0));
+        ok(builder.create("target", class, R1));
+        ok(builder.add_proxy(owner, links, "target"));
+        ok(builder.add_proxy(owner, links, "target"));
+        ok(builder.link(&ById))
+    };
+    assert!(link().validate().is_err());
+
+    let mut evidence = ResolvedReferenceOccurrences::default();
+    evidence.record("owner", "links", 0, "target");
+    assert!(
+        link()
+            .validate_with_resolved_occurrences(&evidence)
+            .is_err()
+    );
+    evidence.record("owner", "links", 1, "wrong-target");
+    assert!(
+        link()
+            .validate_with_resolved_occurrences(&evidence)
+            .is_err()
+    );
+    evidence.record("owner", "links", 1, "target");
+    let graph = ok(ok(link().validate_with_resolved_occurrences(&evidence)).to_model());
+    let owner = graph
+        .elements
+        .iter()
+        .find(|element| element.id == "owner")
+        .unwrap();
+    assert_eq!(owner.values["links"], json!(["target", "target"]));
+}
+
+#[test]
+fn occurrence_evidence_preserves_other_constraints() -> storage::StorageResult<()> {
+    let package = intersect_model::compile_rcore(
+        r#"rcore 1; package occurrences version "1";
+        metamodel "urn:occurrences" prefix t {
+            class Node {
+                ref links: Node [0,2];
+                attr names: String [0,*];
+            }
+        }"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let schema = package.schema();
+    let node = schema.language_class_key("Node")?;
+    assert!(schema.effective_feature(node, "links")?.feature.unique);
+    assert!(schema.effective_feature(node, "names")?.feature.unique);
+    let mut model = materialized::Model::default();
+    model.create(schema, "owner", node, "memory:/model", 0, 0)?;
+    model.create(schema, "target", node, "memory:/model", 0, 0)?;
+    model.elements[0]
+        .values
+        .insert("links".into(), json!(["target", "target"]));
+
+    let mut occurrences = storage::ResolvedReferenceOccurrences::default();
+    occurrences.record("owner", "links", 0, "target");
+    occurrences.record("owner", "links", 1, "wrong-target");
+    let duplicate = format!("Duplicate value: {node}.links");
+    let view = storage::ModelView::new(&model)?;
+    assert_eq!(storage::validate(&view, schema).unwrap_err(), duplicate);
+    assert_eq!(
+        storage::validate_with_resolved_occurrences(&view, schema, None, &occurrences).unwrap_err(),
+        duplicate,
+    );
+    occurrences.record("owner", "links", 1, "target");
+    storage::validate_with_resolved_occurrences(&view, schema, None, &occurrences)?;
+
+    model.elements[0]
+        .values
+        .insert("names".into(), json!(["name", "name"]));
+    occurrences.record("owner", "names", 1, "name");
+    assert_eq!(
+        storage::validate_with_resolved_occurrences(
+            &storage::ModelView::new(&model)?,
+            schema,
+            None,
+            &occurrences
+        )
+        .unwrap_err(),
+        format!("Duplicate value: {node}.names"),
+    );
+    model.elements[0].values.insert("names".into(), json!([]));
+    model.elements[0]
+        .values
+        .insert("links".into(), json!(["target", "target", "target"]));
+    occurrences.record("owner", "links", 2, "target");
+    assert_eq!(
+        storage::validate_with_resolved_occurrences(
+            &storage::ModelView::new(&model)?,
+            schema,
+            None,
+            &occurrences
+        )
+        .unwrap_err(),
+        format!("Multiplicity violation: {node}.links"),
+    );
+    Ok(())
 }
 
 #[test]

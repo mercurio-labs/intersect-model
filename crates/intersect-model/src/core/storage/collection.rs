@@ -84,6 +84,7 @@ fn edit_context(
                 if feature.unique && list.contains(&item) {
                     return Ok(false);
                 }
+                validate_written_attribute_member(schema, feature, &item)?;
                 list.push(item);
                 true
             }
@@ -101,6 +102,7 @@ fn edit_context(
                 if feature.unique && list.contains(&value) {
                     return Err("Duplicate value in unique collection".into());
                 }
+                validate_written_attribute_member(schema, feature, &value)?;
                 list.insert(index, value);
                 true
             }
@@ -114,6 +116,7 @@ fn edit_context(
                 if feature.unique && list.contains(&value) {
                     return Err("Duplicate value in unique collection".into());
                 }
+                validate_written_attribute_member(schema, feature, &value)?;
                 list[index] = value;
                 true
             }

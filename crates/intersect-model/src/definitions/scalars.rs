@@ -270,11 +270,12 @@ impl Builtin {
         Ok(Some(value.to_string()))
     }
     pub fn validate(self, value: &Value) -> Result<(), String> {
-        // EString validation only inspects the wire kind. Keep formatting's
-        // ownership copy for callers that actually request lexical output.
-        // Null still uses the shared nullable/primitive policy in format.
         if self == Self::EString && !value.is_null() {
-            return string_wire(value).map(|_| ());
+            return if value.is_string() {
+                Ok(())
+            } else {
+                isolated_string_units(value).map(|_| ())
+            };
         }
         if self == Self::EByteArray && !value.is_null() {
             return binary::validate_bytes(value);
@@ -292,10 +293,50 @@ impl Builtin {
     }
 }
 
-// Shared wire predicate for formatting and validation; borrowing does not
-// allocate or normalize an already decoded EString payload.
+/// Construct a canonical EString wire value from exact UTF-16 code units.
+/// Scalar text uses a JSON string. Isolated units use a tagged array.
+pub fn estring_from_utf16(units: &[u16]) -> Value {
+    match String::from_utf16(units) {
+        Ok(text) => Value::String(text),
+        Err(_) => serde_json::json!({"kind": "utf16_string", "units": units}),
+    }
+}
+
+/// Read a present EString's exact UTF-16 units, including isolated units.
+pub fn estring_utf16_units(value: &Value) -> Result<Vec<u16>, String> {
+    match value.as_str() {
+        Some(text) => Ok(text.encode_utf16().collect()),
+        None => isolated_string_units(value).map(Iterator::collect),
+    }
+}
+
+pub(crate) fn isolated_string_units(
+    value: &Value,
+) -> Result<impl Iterator<Item = u16> + Clone + '_, String> {
+    let invalid = || "Invalid EString wire value".to_owned();
+    let object = value.as_object().ok_or_else(invalid)?;
+    if object.len() != 2 || object.get("kind").and_then(Value::as_str) != Some("utf16_string") {
+        return Err(invalid());
+    }
+    let units = object
+        .get("units")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let unit = |value: &Value| value.as_u64().and_then(|unit| u16::try_from(unit).ok());
+    if !units.iter().all(|value| unit(value).is_some()) {
+        return Err(invalid());
+    }
+    let units = units.iter().filter_map(unit);
+    if !char::decode_utf16(units.clone()).any(|value| value.is_err()) {
+        return Err("Canonical EString uses a JSON string for Unicode scalar text".into());
+    }
+    Ok(units)
+}
+
 fn string_wire(value: &Value) -> Result<&str, String> {
-    value
-        .as_str()
-        .ok_or_else(|| format!("Invalid {:?} wire value", Builtin::EString))
+    if let Some(text) = value.as_str() {
+        return Ok(text);
+    }
+    let _units = isolated_string_units(value)?;
+    Err("EString contains isolated UTF-16 units and cannot be formatted as UTF-8".into())
 }

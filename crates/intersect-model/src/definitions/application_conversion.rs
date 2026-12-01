@@ -194,6 +194,9 @@ impl<'a> AppliedConversionRegistry<'a> {
                 .map(|checked| &checked.contract)
         })
     }
+    pub(super) fn contains_application(&self, application: &ClosedType) -> bool {
+        self.providers.contains_key(application.identity())
+    }
     pub fn require(&self, application: &ClosedType) -> Result<&AppliedConversionContract, String> {
         Ok(&self.provider(application)?.contract)
     }

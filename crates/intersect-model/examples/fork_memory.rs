@@ -193,6 +193,7 @@ fn schema() -> Schema {
                 parents: Vec::new(),
                 feature_order: Vec::new(),
                 feature_declarations: BTreeMap::new(),
+                non_resolving_references: Default::default(),
                 operations: Vec::new(),
                 name: "Item".into(),
                 abstract_type: false,

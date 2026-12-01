@@ -1055,6 +1055,14 @@ impl<F: AttributeFieldOwner> AttributeValidationPreparation<F> {
         observation.work(1).map_err(PreparationError::Observation)?;
         match self.stage {
             AttributeValueStage::Codec => {
+                if value.is_null()
+                    && schema
+                        .allows_deferred_opaque_null_member(self.field.field(), observation)
+                        .map_err(PreparationError::Observation)?
+                {
+                    self.stage = AttributeValueStage::Done;
+                    return Ok(true);
+                }
                 if self
                     .codec
                     .as_mut()

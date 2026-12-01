@@ -1046,6 +1046,19 @@ impl<'a> ModelTypes<'a> {
         // checked source expression to be representable and the selected target
         // to agree, rather than treating the structural erasure as evidence.
         let assignment_exact = projection.domains.iter().all(|domain| {
+            if !feature.reference
+                && domain.lexical_target.as_deref() == Some(&feature.target)
+                && domain.alternatives.len() == 1
+                && domain.alternatives.first() == Some(&feature.target)
+                && crate::definitions::compiler::erased_class_descriptor(&domain.source.expression)
+                    .is_ok_and(|descriptor| {
+                        descriptor.is_some_and(|datatype| {
+                            Some(datatype.declaration()) == feature.datatype.as_ref()
+                        })
+                    })
+            {
+                return true;
+            }
             let Ok(exact) = crate::definitions::generic_types::RuntimeType::new(
                 domain.source.expression.clone(),
             ) else {
@@ -1633,7 +1646,7 @@ mod prepared_resource_tests {
         };
         let prepared = allocation(&resources)?;
         assert_ne!(prepared.0, input_text);
-        let (bound, resources) = bindings::bind_prepared(&bundle, index, resources, limits)
+        let (bound, resources) = bindings::bind_prepared(&bundle, index, resources, limits, None)
             .map_err(|e| format!("{e:?}"))?;
         assert_eq!(allocation(&resources)?, prepared);
         let (signatures, resources) =

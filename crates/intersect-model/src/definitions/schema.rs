@@ -210,6 +210,9 @@ pub struct Class {
     /// Ordered direct supertypes. Required in the fresh-start schema format.
     pub parents: Vec<String>,
     pub features: BTreeMap<String, Feature>,
+    /// Declared non-containment references whose reads cannot resolve proxies.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub non_resolving_references: BTreeSet<String>,
     /// Source declaration order. Programmatic classes may use deterministic name order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feature_order: Vec<String>,
@@ -480,6 +483,31 @@ impl<A: RuntimeAlternative> PreparedRuntimeFeatures<'_, A> {
     }
 }
 impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> {
+    pub(crate) fn checked_reference_class_view(
+        &self,
+        reference: &Feature,
+        raw: &str,
+    ) -> Result<Feature, String> {
+        use crate::definitions::generic_types::Type;
+        let exact = self
+            .instantiations
+            .get(&reference.target)
+            .map(|ty| ty.expression());
+        let alternate = self.instantiations.get(raw).map(|ty| ty.expression());
+        if !reference.reference
+            || !self.classes.contains_key(raw)
+            || !matches!((exact, alternate),
+                (Some(Type::Classifier { declaration, arguments, raw: false }),
+                 Some(Type::Classifier { declaration: erased, raw: true, .. }))
+                if declaration == erased && !arguments.is_empty())
+        {
+            return Err("Reference class view does not match the declared reference".into());
+        }
+        let mut field = reference.clone();
+        field.target = raw.into();
+        Ok(field)
+    }
+
     /// Resolve canonical members once while borrowing the same immutable schema.
     pub fn prepare_runtime_features(
         &self,
@@ -1428,7 +1456,8 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
         self.require_attribute_conversion(&alternative, conversions)?;
         let value = if let Some(datatype) = self.datatypes.get(target) {
             if datatype.codec().is_ok() {
-                serde_json::to_value(datatype.parse(text)?).map_err(|e| e.to_string())?
+                serde_json::to_value(datatype.parse_with_registry(text, conversions)?)
+                    .map_err(|e| e.to_string())?
             } else {
                 conversions
                     .ok_or("Explicit attribute conversion registry required")?
@@ -1437,9 +1466,9 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
         } else if let Some(enumeration) = self.enumerations.get(target) {
             serde_json::to_value(enumeration.parse(text)?).map_err(|e| e.to_string())?
         } else {
-            crate::definitions::scalars::Builtin::named(target)
-                .ok_or("Unknown attribute lexical codec")?
-                .parse(text)?
+            let codec = crate::definitions::scalars::Builtin::named(target)
+                .ok_or("Unknown attribute lexical codec")?;
+            crate::definitions::conversion::parse_builtin(codec, text, conversions)?
         };
         self.validate_runtime_attribute(receiver, field, &value, conversions)?;
         Ok(value)
@@ -1650,6 +1679,58 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
         while !pending.advance(self)? {}
         pending.finish(self)
     }
+    /// An unset opaque attribute has no payload to qualify. Shape validation
+    /// checks its multiplicity and value validation checks any present payload.
+    pub(crate) fn allows_unconverted_attribute_absence(
+        &self,
+        field: &Feature,
+        observation: &crate::definitions::conversion::InvocationContext<'_>,
+    ) -> Result<bool, String> {
+        let empty_default = if field.upper == 1 {
+            field.default.is_null()
+        } else {
+            field.default.as_array().is_some_and(Vec::is_empty)
+        };
+        if field.reference || !empty_default {
+            return Ok(false);
+        }
+        let Some(datatype) = self
+            .datatypes
+            .get(&field.target)
+            .filter(|datatype| field.datatype.as_ref() == Some(datatype.declaration()))
+        else {
+            return Ok(false);
+        };
+        if datatype.application().is_some() || datatype.codec().is_ok() {
+            return Ok(false);
+        }
+        for contract in &self.conversion_contracts {
+            observation.work(1)?;
+            if &contract.datatype == datatype.declaration() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A null list member has no payload to convert. This applies only to exact
+    /// serializable opaque fields already admitted without a conversion contract.
+    pub(crate) fn allows_deferred_opaque_null_member(
+        &self,
+        field: &Feature,
+        observation: &crate::definitions::conversion::InvocationContext<'_>,
+    ) -> Result<bool, String> {
+        if field.upper == 1
+            || !self
+                .datatypes
+                .get(&field.target)
+                .is_some_and(|datatype| datatype.serializable())
+        {
+            return Ok(false);
+        }
+        self.allows_unconverted_attribute_absence(field, observation)
+    }
+
     /// Require a custom attribute's provider independently of current multiplicity.
     pub fn require_attribute_conversion(
         &self,
@@ -1714,6 +1795,31 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
             return Err("Reference is not an attribute".into());
         }
         if value.is_null() {
+            // A collection position distinguishes a null member from absence.
+            // A checked opaque provider validates present payloads. A null
+            // position carries no payload.
+            use crate::definitions::scalars::Builtin;
+            let nullable = match &field.datatype {
+                None => Builtin::named(&field.target).is_some_and(Builtin::nullable),
+                Some(declaration) => self
+                    .datatypes
+                    .get(&field.target)
+                    .filter(|datatype| datatype.declaration() == declaration)
+                    .is_some_and(|datatype| {
+                        datatype.codec().map_or_else(
+                            |_| {
+                                datatype.serializable()
+                                    && conversions.is_some_and(|registry| {
+                                        registry.require_datatype(datatype).is_ok()
+                                    })
+                            },
+                            Builtin::nullable,
+                        )
+                    }),
+            };
+            if field.upper != 1 && nullable {
+                return Ok(());
+            }
             return Err("Null is absence, not a present attribute value".into());
         }
         if let Some(id) = &field.datatype {
@@ -1849,6 +1955,34 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
         while !pending.advance(self)? {}
         pending.finish()
     }
+    /// Qualify a reference under an explicitly selected raw view of its declaration.
+    /// The ordinary reference checker continues to use the declared application.
+    pub fn reference_conforms_with_class_view(
+        &self,
+        receiver: &str,
+        name: &str,
+        actual: &str,
+        raw: &str,
+    ) -> Result<bool, String> {
+        let member = self.effective_feature(receiver, name)?;
+        let MemberIdentity::Source { declaration } = member.identity else {
+            return Err("Reference class view requires a source declaration".into());
+        };
+        self.validate_member_declaration(member.owner, &declaration)?;
+        let field = self.checked_reference_class_view(member.feature, raw)?;
+        let mut pending = ReferenceConformancePreparation::from_selected_source_observed(
+            receiver,
+            name,
+            actual,
+            member.owner,
+            &field,
+            &crate::definitions::conversion::InvocationContext::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        while !pending.advance(self)? {}
+        pending.finish()
+    }
+
     pub fn conforms(&self, actual: &str, expected: &str) -> bool {
         self.conforms_observed(
             actual,

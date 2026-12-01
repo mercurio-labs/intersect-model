@@ -4,6 +4,7 @@ use crate::{
     core::{query::QueryBudget, storage::ModelRead},
     definitions::{
         bundle::{DefinitionBundle, SourceId},
+        conversion::ConversionRegistry,
         ecore::ParseLimits,
         model_definition::{CheckedStructure, ModelDefinitionView, StructureSelection},
         preparation::PreparedModelDefinition,
@@ -27,6 +28,119 @@ pub struct RcoreGetters<'a> {
     entry: &'a SourceId,
     getters: SourceGetters,
     limits: ExecutionLimits,
+    conversions: Option<&'a ConversionRegistry<'a>>,
+}
+
+/// One live host implementation of a checked, receiver-only external getter.
+pub struct ExternalGetter<'a, F> {
+    schema: &'a Schema,
+    receiver: &'a str,
+    feature: &'a str,
+    member: crate::definitions::schema::MemberIdentity,
+    conversions: Option<&'a ConversionRegistry<'a>>,
+    implementation: F,
+}
+
+impl<'a, F> ExternalGetter<'a, F>
+where
+    F: Fn(&dyn ModelRead, &str, &mut QueryBudget) -> Result<Value, String>,
+{
+    /// Bind an implementation after the ordinary compiler checks the selected
+    /// behavior source against its exact structural definitions.
+    pub fn bind(
+        definition: &'a crate::definitions::model_definition::CompiledModelDefinition<'_>,
+        receiver: &str,
+        feature: &str,
+        function: &str,
+        conversions: Option<&'a ConversionRegistry<'a>>,
+        implementation: F,
+    ) -> Result<Self, String> {
+        use crate::definitions::schema::DerivedArgument;
+
+        let schema = definition.schema();
+        let mut matching = definition
+            .semantics()
+            .derived
+            .iter()
+            .filter(|rule| rule.class == receiver && rule.feature == feature);
+        let rule = matching
+            .next()
+            .ok_or("Missing external getter declaration")?;
+        if matching.next().is_some()
+            || !matches!(&rule.expression,
+                Expression::External { function: name, arguments }
+                    if name == function && matches!(arguments.as_slice(), [DerivedArgument::Receiver]))
+        {
+            return Err("Expected one checked receiver-only external getter".into());
+        }
+        let member = schema.effective_feature(&rule.class, &rule.feature)?;
+        if !member.feature.reference {
+            schema.require_attribute_conversion(member.feature, conversions)?;
+        }
+        Ok(Self {
+            schema,
+            receiver: &rule.class,
+            feature: &rule.feature,
+            member: member.identity,
+            conversions,
+            implementation,
+        })
+    }
+}
+
+impl<F> crate::core::query::DerivedValues for ExternalGetter<'_, F>
+where
+    F: Fn(&dyn ModelRead, &str, &mut QueryBudget) -> Result<Value, String>,
+{
+    fn schema_revision(&self) -> Option<&str> {
+        Some(&self.schema.revision)
+    }
+
+    fn supports(&self, class: &str, feature: &str) -> bool {
+        feature == self.feature
+            && self.schema.conforms(class, self.receiver)
+            && self
+                .schema
+                .effective_feature(class, feature)
+                .is_ok_and(|member| member.identity == self.member)
+    }
+
+    fn read(
+        &self,
+        store: &dyn ModelRead,
+        id: &str,
+        feature: &str,
+        budget: &mut QueryBudget,
+    ) -> Result<Value, String> {
+        budget.charge()?;
+        if store.revision()? != self.schema.revision {
+            return Err("External getter belongs to another schema revision".into());
+        }
+        let mut actual = None;
+        store.inspect(id, &mut |object| {
+            if object.type_identity() != self.schema.identity(object.class()) {
+                return Err("External getter receiver has a foreign type identity".into());
+            }
+            actual = Some(object.class().to_owned());
+            Ok(())
+        })?;
+        let class = actual.ok_or("Missing external getter object")?;
+        if !self.supports(&class, feature) {
+            return Err("External getter does not own this effective member".into());
+        }
+        let member = self.schema.feature_by_id(&class, &self.member)?;
+        let value = (self.implementation)(store, id, budget)?;
+        crate::core::storage::validate_computed_value(
+            store,
+            self.schema,
+            &class,
+            member.feature,
+            &value,
+            budget,
+            self.conversions,
+        )?;
+        Ok(value)
+    }
 }
 
 fn check_selectors(expected: &[Derivation], cached: &[Derivation]) -> Result<(), String> {
@@ -86,6 +200,28 @@ impl<'a> RcoreGetters<'a> {
         limits: ExecutionLimits,
         source_limits: ParseLimits,
     ) -> Result<Self, String> {
+        Self::from_checked_structure_with_conversions(
+            definition,
+            checked,
+            behavior,
+            None,
+            verification,
+            limits,
+            source_limits,
+        )
+    }
+
+    /// Activate checked getters using the caller's explicit conversion policies
+    /// for verification and subsequent reads.
+    pub fn from_checked_structure_with_conversions(
+        definition: ModelDefinitionView<'a>,
+        checked: CheckedStructure<'a>,
+        behavior: &'a SourceId,
+        conversions: Option<&'a ConversionRegistry<'a>>,
+        verification: &Limits,
+        limits: ExecutionLimits,
+        source_limits: ParseLimits,
+    ) -> Result<Self, String> {
         checked.require_schema(definition.schema())?;
         let cached = definition
             .semantics()
@@ -99,6 +235,7 @@ impl<'a> RcoreGetters<'a> {
             checked.sources(),
             behavior,
             &cached,
+            conversions,
             verification,
             limits,
             source_limits,
@@ -122,6 +259,7 @@ impl<'a> RcoreGetters<'a> {
             definition.sources(),
             definition.behavior_source(),
             &cached,
+            None,
             verification,
             limits,
             source_limits,
@@ -134,6 +272,7 @@ impl<'a> RcoreGetters<'a> {
         bundle: &'a DefinitionBundle,
         entry: &'a SourceId,
         cached: &[Derivation],
+        conversions: Option<&'a ConversionRegistry<'a>>,
         verification: &Limits,
         limits: ExecutionLimits,
         source_limits: ParseLimits,
@@ -150,15 +289,22 @@ impl<'a> RcoreGetters<'a> {
         if expected.is_empty() {
             return Err("Selected Rcore entry declares no source getters".into());
         }
-        let getters =
-            SourceGetters::compile_rules(schema, &expected, bundle, verification, source_limits)
-                .map_err(|error| error.to_string())?;
+        let getters = SourceGetters::compile_rules(
+            schema,
+            &expected,
+            bundle,
+            conversions,
+            verification,
+            source_limits,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             schema,
             bundle,
             entry,
             getters,
             limits,
+            conversions,
         })
     }
 
@@ -188,7 +334,10 @@ impl<'a> RcoreGetters<'a> {
         let getter = self.getters.selected(&actual, feature)?;
         let result = scope_runtime::evaluate_getter(
             getter,
-            &ExecutionContext::new(self.bundle),
+            &ExecutionContext {
+                conversions: self.conversions,
+                ..ExecutionContext::new(self.bundle)
+            },
             self.schema,
             reads,
             owner,

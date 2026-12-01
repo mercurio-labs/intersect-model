@@ -57,7 +57,25 @@ pub fn compile_function_with_source_limits(
     limits: &Limits,
     source_limits: crate::definitions::ecore::ParseLimits,
 ) -> std::result::Result<VerifiedExecutable, Vec<SyntaxDiagnostic>> {
-    compile(bundle, entry, selection, None, limits, false, source_limits)
+    compile_function_with_context(bundle, entry, selection, None, limits, source_limits)
+}
+pub(crate) fn compile_function_with_context(
+    bundle: &DefinitionBundle,
+    entry: &SourceId,
+    selection: &EntrySelection,
+    registry: Option<&ConversionRegistry<'_>>,
+    limits: &Limits,
+    source_limits: crate::definitions::ecore::ParseLimits,
+) -> std::result::Result<VerifiedExecutable, Vec<SyntaxDiagnostic>> {
+    compile(
+        bundle,
+        entry,
+        selection,
+        registry,
+        limits,
+        false,
+        source_limits,
+    )
 }
 /// Compile a source-authorized provider boundary. Only its entry may be external.
 pub(crate) fn compile_contract(

@@ -18,6 +18,13 @@ impl ObjId {
             u32::try_from(index).map_err(|_| "Mounted object index exceeds u32")?,
         ))
     }
+    pub(crate) fn from_validation_index(index: usize) -> Result<Self, FrozenError> {
+        u32::try_from(index)
+            .ok()
+            .filter(|index| *index != NONE)
+            .map(Self)
+            .ok_or(FrozenError::Capacity("validation proxy objects"))
+    }
     pub fn index(self) -> usize {
         self.0 as usize
     }
