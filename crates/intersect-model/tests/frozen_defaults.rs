@@ -171,11 +171,18 @@ fn frozen_store_attribute_writes_use_the_redefining_slots() -> Result<(), String
     })?;
     assert_eq!(store.value("t", "tag")?, Some(json!("short")));
     assert_eq!(store.value("t", "tags")?, Some(json!(["first", "second"])));
+    // The redefined names read the same slots they were written through.
+    assert_eq!(store.value("t", "label")?, Some(json!("short")));
+    assert_eq!(
+        store.value("t", "labels")?,
+        Some(json!(["first", "second"]))
+    );
 
     let transaction = store.begin()?;
     store.set_value("t", "label", None)?;
     store.append_value("t", "labels", json!("third"))?;
     assert_eq!(store.value("t", "tag")?, None);
+    assert_eq!(store.value("t", "label")?, None);
     assert_eq!(
         store.value("t", "tags")?,
         Some(json!(["first", "second", "third"]))

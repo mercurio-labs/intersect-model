@@ -1159,7 +1159,9 @@ impl ModelRead for FrozenStore {
         let Some(feature) = mm.feature(header.class, field) else {
             return Ok(None);
         };
-        let Some(slot) = mm.slot(header.class, feature) else {
+        // Writes of a redefined attribute go to its redefining slot
+        // (`write_feature`), so a read by either name uses that slot too.
+        let Some(slot) = mm.read_slot(header.class, feature) else {
             return Ok(None);
         };
         let current = *self
