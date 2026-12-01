@@ -282,14 +282,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "intersect-views"
-version = "0.1.0-alpha.2"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "iri-string"
 version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
