@@ -21,8 +21,16 @@ jobs:
   stage:
     name: Package explicit inputs
     runs-on: ubuntu-latest
+    # The receipt records the checkout path. Consumers on the same runner image
+    # share this job's workspace path, so check out one level down: the recorded
+    # path then does not exist where the staged packages are verified.
+    defaults:
+      run:
+        working-directory: source
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
       - name: Install pinned Rust
         run: rustup toolchain install 1.99.1 --profile minimal
       - name: Fetch locked registry inputs
@@ -43,7 +51,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: xtext-stage-${{ github.sha }}
-          path: target/xtext-stage/
+          path: source/target/xtext-stage/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
