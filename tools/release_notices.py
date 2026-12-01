@@ -16,6 +16,9 @@ RULES = (
      ('crates/intersect-model/src/definitions/scalar_unicode.rs',
       'crates/intersect-model/src/definitions/ecore_identifier.rs'),
      ('fixtures/unicode-13/LICENSE.txt', 'fixtures/unicode-13/README.md')),
+    ('unicode15-keywords', 'Unicode 15 keyword case mappings', 'Unicode-3.0',
+     ('crates/intersect-text/src/grammar/keyword_case.rs',),
+     ('fixtures/unicode-13/LICENSE.txt',)),
     ('emf', 'Eclipse EMF Ecore 2.38.0', 'EPL-2.0',
      ('crates/intersect-model/assets/fixtures/definition-conformance/upstream/ecore/',
       'fixtures/definition-conformance/upstream/ecore/'),
@@ -40,6 +43,9 @@ RULES = (
       'fixtures/definition-conformance/mercurio/LICENSE-Mercurio',
       'fixtures/definition-conformance/mercurio/artifacts.json',
       'fixtures/definition-conformance/README.md')),
+    ('google-protobuf-dt', 'Google protobuf-dt grammar', 'EPL-1.0',
+     ('fixtures/compatibility/upstream/google-protobuf-dt/',),
+     ('fixtures/compatibility/upstream/google-protobuf-dt/LICENSE.html',)),
 )
 
 # The registry tarball omits these repository-root licenses. Never substitute
