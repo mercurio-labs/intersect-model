@@ -379,11 +379,23 @@ impl LinkedModel {
     /// position (`<owner>/implicit/<feature>/<n>`, then `/<feature>/<n>` for
     /// what it contains), the same on every run; it is marked implicit and has
     /// no source text. Run it before `complete_defaults`, which then covers
-    /// the new objects too.
+    /// the new objects too. Completion requires stored containment slots.
     pub fn complete_implicit(mut self, implicits: &dyn Implicits) -> Result<Self, Diagnostics> {
         let features = implicits.features();
         if features.is_empty() {
             return Ok(self);
+        }
+        for feature in &features {
+            if let Some(info) = self.metamodel.feature_info(*feature)
+                && info.kind == FeatureKind::Containment
+                && info.derived
+            {
+                return Err(Diagnostics(vec![Violation::Resolver(format!(
+                    "Cannot complete implicit objects for derived containment {}.{}",
+                    self.metamodel.class_key(info.owner),
+                    self.metamodel.feature_name(*feature)
+                ))]));
+            }
         }
         let mut additions: Vec<(ObjId, FeatureId, Vec<ImplicitObject>)> = Vec::new();
         let mut problems = Vec::new();
@@ -745,7 +757,7 @@ enum ProxyState {
 pub enum LinkError {
     /// The reference is already being resolved further up this chain.
     Cycle,
-    /// The reference could not be resolved; its diagnostic is already recorded.
+    /// A reference is unresolved. Reads may leave it for the explicit linking pass.
     Unresolved,
 }
 impl std::fmt::Display for LinkError {
@@ -757,8 +769,8 @@ impl std::fmt::Display for LinkError {
     }
 }
 
-/// One stored value as seen during linking. References are always resolved
-/// targets; reading an unresolved reference resolves it first.
+/// One stored value as seen during linking. References yield resolved targets.
+/// Reading an unresolved reference can resolve it if the metamodel permits it.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum LinkValue<'a> {
     /// An imported element omitted the member.

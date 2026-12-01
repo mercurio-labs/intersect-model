@@ -266,4 +266,73 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn occurrence_validation_checks_exact_slot_and_retains_other_constraints() -> StorageResult<()>
+    {
+        let package = crate::compile_rcore(
+            r#"rcore 1; package occurrences version "1";
+            metamodel "urn:occurrences" prefix t {
+                class Node {
+                    ref links: Node [0,2];
+                    attr names: String [0,*];
+                }
+            }"#,
+        )
+        .map_err(|error| error.to_string())?;
+        let schema = package.schema();
+        let node = schema.language_class_key("Node")?;
+        assert!(schema.effective_feature(node, "links")?.feature.unique);
+        assert!(schema.effective_feature(node, "names")?.feature.unique);
+        let mut model = Model::default();
+        model.create(schema, "owner", node, "memory:/model", 0, 0)?;
+        model.create(schema, "target", node, "memory:/model", 0, 0)?;
+        model.elements[0]
+            .values
+            .insert("links".into(), json!(["target", "target"]));
+
+        let mut occurrences = ResolvedReferenceOccurrences::default();
+        occurrences.record("owner", "links", 0, "target");
+        occurrences.record("owner", "links", 1, "wrong-target");
+        let duplicate = format!("Duplicate value: {node}.links");
+        let view = ModelView::new(&model)?;
+        assert_eq!(validate(&view, schema).unwrap_err(), duplicate);
+        assert_eq!(
+            validate_with_resolved_occurrences(&view, schema, None, &occurrences).unwrap_err(),
+            duplicate,
+        );
+        occurrences.record("owner", "links", 1, "target");
+        validate_with_resolved_occurrences(&view, schema, None, &occurrences)?;
+
+        model.elements[0]
+            .values
+            .insert("names".into(), json!(["name", "name"]));
+        occurrences.record("owner", "names", 1, "name");
+        assert_eq!(
+            validate_with_resolved_occurrences(
+                &ModelView::new(&model)?,
+                schema,
+                None,
+                &occurrences
+            )
+            .unwrap_err(),
+            format!("Duplicate value: {node}.names"),
+        );
+        model.elements[0].values.insert("names".into(), json!([]));
+        model.elements[0]
+            .values
+            .insert("links".into(), json!(["target", "target", "target"]));
+        occurrences.record("owner", "links", 2, "target");
+        assert_eq!(
+            validate_with_resolved_occurrences(
+                &ModelView::new(&model)?,
+                schema,
+                None,
+                &occurrences
+            )
+            .unwrap_err(),
+            format!("Multiplicity violation: {node}.links"),
+        );
+        Ok(())
+    }
 }

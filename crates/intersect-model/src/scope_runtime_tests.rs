@@ -377,3 +377,45 @@ fn source_scope_rejects_duplicate_declared_unique_input_without_normalizing() ->
     );
     Ok(())
 }
+
+#[test]
+fn unique_input_storage_reserves_growing_tables_before_inserting() -> Result<(), String> {
+    use crate::definitions::{
+        conversion::{InvocationObserver, ProviderId},
+        retained_storage::RETAINED_NODE_BYTES,
+    };
+    use std::rc::Rc;
+
+    struct Storage(Cell<usize>);
+    impl InvocationObserver for Storage {
+        fn before_invoke(&self, _: &ProviderId) -> Result<(), String> {
+            panic!("reserving a unique input slot cannot invoke a provider")
+        }
+        fn retain_storage(&self, bytes: usize) -> Result<(), String> {
+            self.0.set(
+                self.0
+                    .get()
+                    .checked_sub(bytes)
+                    .ok_or("unique-input storage exhausted")?,
+            );
+            Ok(())
+        }
+    }
+
+    // Allow the initial slot and each table through capacity 64.
+    let storage = Rc::new(Storage(Cell::new(127 * RETAINED_NODE_BYTES)));
+    let observation = InvocationContext::new(storage.clone());
+    let mut state = UniqueRead::default();
+    for value in 0..64 {
+        state.reserve_value_slot(&observation)?;
+        assert!(state.values.insert(Value::from(value)));
+    }
+    assert_eq!(storage.0.get(), 0);
+    assert_eq!(
+        state.reserve_value_slot(&observation),
+        Err("unique-input storage exhausted".into())
+    );
+    assert_eq!(state.reserved_values, 64);
+    assert_eq!(state.values.len(), 64);
+    Ok(())
+}

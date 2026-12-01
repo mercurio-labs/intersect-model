@@ -4,7 +4,7 @@ use crate::definitions::{
     ecore::{ErrorKind, ImportError},
     generic_resolution::{AppliedOperation, Resolver, SpecializedMember},
     generic_types::ClosedType,
-    operations::{DeclaredOperation, Operation, TypeTarget},
+    operations::{DeclaredOperation, Operation, ParameterType, TypeTarget},
     resources::DeclarationId,
     schema::{PreparationError, reserve_preparation, reserve_preparation_value},
 };
@@ -265,20 +265,16 @@ impl<A: crate::definitions::schema::RuntimeAlternative>
                 self.operation_parameter_type(target)?;
                 resolver.pinned_operation_builtin(name)?
             }
-            TypeTarget::Class(name) => {
-                self.operation_parameter_type(target)?;
-                if let Some(application) = self.instantiations.get(name) {
-                    return Ok(application.expression().clone());
+            TypeTarget::Class(name) => match self.operation_parameter_type(target)? {
+                ParameterType::Classifier { declaration } => declaration,
+                _ => {
+                    return self
+                        .instantiations
+                        .get(name)
+                        .map(|application| application.expression().clone())
+                        .ok_or_else(|| "Concrete operation class requires source identity".into());
                 }
-                let source = self
-                    .declarations
-                    .get(name)
-                    .ok_or("Concrete operation class requires source identity")?;
-                DeclarationId {
-                    source: source.source.clone(),
-                    path: source.path.clone(),
-                }
-            }
+            },
             TypeTarget::Datatype(name) => {
                 self.operation_parameter_type(target)?;
                 let datatype = self

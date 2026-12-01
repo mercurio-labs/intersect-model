@@ -1679,6 +1679,7 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
         while !pending.advance(self)? {}
         pending.finish(self)
     }
+
     /// An unset opaque attribute has no payload to qualify. Shape validation
     /// checks its multiplicity and value validation checks any present payload.
     pub(crate) fn allows_unconverted_attribute_absence(
@@ -1796,6 +1797,7 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
         }
         if value.is_null() {
             // A collection position distinguishes a null member from absence.
+            // Deferred opaque null members are handled before codec preparation.
             // A checked opaque provider validates present payloads. A null
             // position carries no payload.
             use crate::definitions::scalars::Builtin;
@@ -1807,12 +1809,7 @@ impl<A: RuntimeAlternative> crate::definitions::schema::SchemaRepresentation<A> 
                     .filter(|datatype| datatype.declaration() == declaration)
                     .is_some_and(|datatype| {
                         datatype.codec().map_or_else(
-                            |_| {
-                                datatype.serializable()
-                                    && conversions.is_some_and(|registry| {
-                                        registry.require_datatype(datatype).is_ok()
-                                    })
-                            },
+                            |_| conversions.is_some() && datatype.serializable(),
                             Builtin::nullable,
                         )
                     }),

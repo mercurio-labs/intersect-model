@@ -105,7 +105,7 @@ and `*` means unbounded. Ordered and unique are the defaults.
 | `transient`, `volatile` | Preserve persistence/storage metadata; each execution/interchange path determines admission |
 | `unsettable` | Preserve explicit assignment-state semantics where supported |
 | `id` | Mark an identifying attribute |
-| `noresolve` | Preserve reference proxy-resolution metadata |
+| `noresolve` | A read leaves a pending reference for the explicit linking pass |
 
 Defaults are attribute-only; opposites and containment are reference-only.
 Repeated/unknown modifiers and unsupported combinations diagnose. A parsed flag
@@ -300,6 +300,11 @@ edges together when caching or transporting definitions.
 Use Ecore migration when importing existing metamodels. Inspect the conversion
 report and retain original provenance. Unsupported constructs need an explicit
 resolution; successful parsing or extraction does not establish native behavior.
+For a model that references the standard Ecore library, add the exact
+`standard_datatype_source()` as a direct dependency. If it has no migration
+target, migration retains its source identity. A reference through Eclipse's
+standard workspace URI resolves to that dependency when the bundle supplies
+no directly declared resource at that URI.
 
 ## Choose the execution path
 

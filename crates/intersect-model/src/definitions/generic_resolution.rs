@@ -1608,6 +1608,48 @@ impl Resolver {
         Ok(checked.raw_type)
     }
 
+    /// Evaluate the reflective default of an exact, retained Ecore feature.
+    /// The result uses the resolved classifier's native value representation.
+    pub fn structural_feature_default(
+        &self,
+        feature: &DeclarationId,
+        conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    ) -> Result<serde_json::Value, ImportError> {
+        let node = self.node(feature)?;
+        let owner = parent(feature)?;
+        if !named(node, "eStructuralFeatures")
+            || !matches!(kind(node)?, "EAttribute" | "EReference")
+            || self.classifier(&owner)? != TargetKind::Class
+        {
+            return Err(error(
+                &node.opening,
+                "Default requires an Ecore structural feature",
+            ));
+        }
+        let upper = attr(node, "upperBound")
+            .map_or(Ok(1), str::parse::<i32>)
+            .map_err(|_| error(&node.opening, "Invalid Ecore upperBound"))?;
+        if node
+            .children
+            .iter()
+            .any(|child| named(child, "defaultValueLiteral"))
+        {
+            return Err(ImportError::new(
+                ErrorKind::Unsupported,
+                &node.opening,
+                "Child encoding of defaultValueLiteral is unsupported",
+            ));
+        }
+        let literal = attr(node, "defaultValueLiteral");
+        let signatures = self.check_legacy(feature)?;
+        let target = match signatures.first().map(|row| row.raw_types.as_slice()) {
+            None | Some([]) => None,
+            Some([target]) => Some(target),
+            Some(_) => return Err(error(&node.opening, "Feature eType needs one classifier")),
+        };
+        self.project_classifier_default(target, upper, literal, conversions, |_, value| Ok(value))
+    }
+
     /// Project a default while the exact classifier and its native value are
     /// both available. Callers can preserve the storage value or encode it.
     pub(crate) fn project_classifier_default(

@@ -3,7 +3,7 @@ use intersect_model::definitions::{
     compiler::materialize_runtime_types,
     generic_resolution::Resolver,
     generic_types::{RuntimeType, Type},
-    operations::TypeTarget,
+    operations::{ParameterType, TypeTarget},
     schema::{EOBJECT_REFERENCE_TOP, eobject_reference_top_declaration},
 };
 #[test]
@@ -113,6 +113,35 @@ fn user_operation_eobject_targets_keep_real_class_identity_and_source_bridge() {
         sources: vec![source],
         namespaces: vec![],
     };
+    let projected = materialize_runtime_types(&bundle, std::slice::from_ref(&owner), None).unwrap();
+    let owner_key = projected.class_key_for_type(&owner).unwrap();
+    let operations = projected.resolved_operations(owner_key).unwrap();
+    let operation = operations[0].selected.operation;
+    let target = TypeTarget::Class(EOBJECT_REFERENCE_TOP.into());
+    assert_eq!(operation.result.target.as_ref(), Some(&target));
+    assert_eq!(operation.parameters[0].value.target.as_ref(), Some(&target));
+    let declaration = eobject_reference_top_declaration().unwrap();
+    assert_eq!(
+        operations[0].signature.parameters,
+        [ParameterType::Classifier {
+            declaration: declaration.clone(),
+        }]
+    );
+    assert!(!projected.classes.contains_key(EOBJECT_REFERENCE_TOP));
+    assert!(projected.conforms(owner_key, EOBJECT_REFERENCE_TOP));
+    let resolver = Resolver::new(&bundle).unwrap();
+    projected
+        .instantiate_runtime_operation(&resolver, &owner, &operation.declaration, None, &[])
+        .unwrap();
+
+    let mut invalid = projected;
+    invalid.reference_top = None;
+    assert!(invalid.operation_parameter_type(&target).is_err());
+    let mut wrong_declaration = declaration;
+    wrong_declaration.path.clear();
+    invalid.reference_top = Some(wrong_declaration);
+    assert!(invalid.operation_parameter_type(&target).is_err());
+
     let schema = materialize_runtime_types(&bundle, &[owner.clone(), top.clone()], None).unwrap();
     let owner_key = schema.class_key_for_type(&owner).unwrap();
     let top_key = schema.class_key_for_type(&top).unwrap();

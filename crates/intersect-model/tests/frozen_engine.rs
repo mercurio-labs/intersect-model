@@ -606,6 +606,189 @@ fn link_reports_every_unresolved_and_ambiguous_name() {
 }
 
 #[test]
+fn noresolve_reference_linking_preserves_the_recorded_slot() {
+    let source = SOURCE.replace("ref links: Node [0,*];", "ref links: Node [0,*] noresolve;");
+    let package = ok(intersect_model::compile_rcore_at(
+        "memory:/noresolve.rcore",
+        &source,
+    ));
+    let schema = package.schema();
+    let node_key = key(schema, "Node");
+    assert!(
+        schema.classes[&node_key]
+            .non_resolving_references
+            .contains("links")
+    );
+    let mut invalid = schema.clone();
+    invalid
+        .classes
+        .get_mut(&node_key)
+        .unwrap()
+        .non_resolving_references
+        .insert("unknown".into());
+    assert!(
+        invalid
+            .validate()
+            .unwrap_err()
+            .contains("Invalid proxy resolution policy")
+    );
+    let mm = Arc::new(ok(Metamodel::freeze(schema)));
+    let node = mm.class(&node_key).unwrap();
+    let buddy = mm.feature(node, "buddy").unwrap();
+    let links = mm.feature(node, "links").unwrap();
+    let name = mm.feature(node, "name").unwrap();
+    let mut builder = ModelBuilder::new(mm);
+    let owner = ok(builder.create("owner", node, R0));
+    let target = ok(builder.create("target", node, R1));
+    ok(builder.add_proxy(owner, buddy, "target"));
+    ok(builder.add_proxy(owner, links, "target"));
+    ok(builder.set_str(owner, name, "owner"));
+    ok(builder.set_str(target, name, "target"));
+    let calls = std::cell::RefCell::new(Vec::new());
+    let resolver = |view: &LinkView<'_>, object, feature, spelling: &str| {
+        calls.borrow_mut().push(feature);
+        if feature == buddy {
+            assert_eq!(view.item(object, links, 0), Err(LinkError::Unresolved));
+            assert_eq!(calls.borrow().as_slice(), [buddy]);
+        } else {
+            assert_eq!(view.value(object, buddy), Ok(Some(LinkValue::Ref(target))));
+        }
+        Ok(view.lookup(spelling))
+    };
+    let linked = ok(builder.link(&resolver));
+    assert_eq!(calls.into_inner(), [buddy, links]);
+    let graph = ok(ok(linked.validate()).to_model());
+    let object = graph
+        .elements
+        .iter()
+        .find(|element| element.id == "owner")
+        .unwrap();
+    assert_eq!(object.values["links"], json!(["target"]));
+    assert_eq!(object.values["buddy"], json!("target"));
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+pub fn frozen_resolver_distinguishes_equal_spellings_by_live_feature_index() {
+    struct IndexedResolver {
+        buddy: FeatureId,
+        links: FeatureId,
+        calls: std::cell::RefCell<Vec<Option<usize>>>,
+    }
+    impl Resolver for IndexedResolver {
+        fn resolve(
+            &self,
+            _: &LinkView<'_>,
+            _: ObjId,
+            _: FeatureId,
+            _: &str,
+        ) -> Result<Option<ObjId>, FrozenError> {
+            panic!("linking should pass the occurrence");
+        }
+
+        fn resolve_occurrence(
+            &self,
+            occurrence: LinkOccurrence<'_, '_>,
+        ) -> Result<Option<ObjId>, FrozenError> {
+            assert_eq!(occurrence.spelling, "😀");
+            let index = occurrence.index()?;
+            self.calls.borrow_mut().push(index);
+            let view = occurrence.view();
+            if occurrence.feature == self.buddy {
+                assert_eq!(index, None);
+                // Request the second proxy first. Its index must reflect its
+                // feature slot rather than the order in which callbacks run.
+                let value = view.item(occurrence.owner, self.links, 2).unwrap();
+                let Some(LinkValue::Ref(target)) = value else {
+                    panic!("expected a linked target");
+                };
+                return Ok(Some(target));
+            }
+            assert_eq!(occurrence.feature, self.links);
+            let identity = match index {
+                Some(1) => "isolated",
+                Some(2) => "scalar",
+                _ => panic!("unexpected reference position {index:?}"),
+            };
+            Ok(view.lookup(identity))
+        }
+    }
+
+    let schema = fixture_schema();
+    let mm = Arc::new(ok(Metamodel::freeze(&schema)));
+    let node = mm.class(&key(&schema, "Node")).unwrap();
+    let mut builder = ModelBuilder::new(mm.clone());
+    let owner = ok(builder.create("owner", node, R0));
+    let linked = ok(builder.create("known", node, R0));
+    ok(builder.create("isolated", node, R0));
+    ok(builder.create("scalar", node, R0));
+    let buddy = mm.feature(node, "buddy").unwrap();
+    let links = mm.feature(node, "links").unwrap();
+    ok(builder.add_proxy(owner, buddy, "😀"));
+    ok(builder.add_ref(owner, links, linked));
+    ok(builder.add_proxy(owner, links, "😀"));
+    ok(builder.add_proxy(owner, links, "😀"));
+
+    let resolver = IndexedResolver {
+        buddy,
+        links,
+        calls: Default::default(),
+    };
+    let graph = ok(ok(ok(builder.link(&resolver)).validate()).to_model());
+    assert_eq!(resolver.calls.into_inner(), [None, Some(2), Some(1)]);
+    let object = graph
+        .elements
+        .iter()
+        .find(|object| object.id == "owner")
+        .unwrap();
+    assert_eq!(
+        object.values["links"],
+        json!(["known", "isolated", "scalar"])
+    );
+    assert_eq!(object.values["buddy"], json!("scalar"));
+}
+
+#[test]
+fn frozen_validation_retains_only_exact_resolved_reference_occurrences() {
+    let schema = fixture_schema();
+    let mm = Arc::new(ok(Metamodel::freeze(&schema)));
+    let node = mm.class(&key(&schema, "Node")).unwrap();
+    let links = mm.feature(node, "links").unwrap();
+    let linked = || {
+        let mut builder = ModelBuilder::new(mm.clone());
+        let owner = ok(builder.create("owner", node, R0));
+        let target = ok(builder.create("target", node, R0));
+        ok(builder.add_ref(owner, links, target));
+        ok(builder.add_proxy(owner, links, "target"));
+        ok(builder.add_proxy(owner, links, "target"));
+        ok(builder.link(&ById))
+    };
+    let rejects = |result: Result<Model, Diagnostics>| {
+        assert!(
+            matches!(result, Err(error) if error.0.iter().any(|violation| matches!(
+                violation, Violation::Duplicate { object, feature } if object == "owner" && feature == "links"
+            )))
+        );
+    };
+    rejects(linked().validate());
+    let mut occurrences = storage::ResolvedReferenceOccurrences::default();
+    occurrences.record("owner", "links", 0, "target");
+    occurrences.record("owner", "links", 1, "target");
+    rejects(linked().validate_with_resolved_occurrences(&occurrences));
+    occurrences.record("owner", "links", 2, "other");
+    rejects(linked().validate_with_resolved_occurrences(&occurrences));
+    occurrences.record("owner", "links", 2, "target");
+    let model = ok(linked().validate_with_resolved_occurrences(&occurrences));
+    let owner = model.lookup("owner").unwrap();
+    assert_eq!(
+        owner
+            .refs(links)
+            .map(|target| target.identity())
+            .collect::<Vec<_>>(),
+        ["target", "target", "target"]
+    );
+}
+
+#[test]
 fn builder_refuses_shape_errors_immediately() {
     let schema = fixture_schema();
     let mm = Arc::new(ok(Metamodel::freeze(&schema)));

@@ -37,6 +37,13 @@ pub(super) trait InputFamily: Sized {
     ) -> Result<Option<String>> {
         Ok(None)
     }
+    fn borrowed_datatype<'a>(
+        _: &'a Self::Domains,
+        _: &DeclarationId,
+        _: &InvocationContext<'_>,
+    ) -> std::result::Result<Option<&'a crate::definitions::datatypes::Datatype>, String> {
+        Ok(None)
+    }
     fn direct_ownership(
         _: &State<'_, '_, '_, Self>,
         _: &str,
@@ -261,6 +268,13 @@ pub(crate) trait BorrowedInputAuthority {
     ) -> std::result::Result<Option<String>, String> {
         Ok(None)
     }
+    fn datatype(
+        &self,
+        _: &DeclarationId,
+        _: &InvocationContext<'_>,
+    ) -> std::result::Result<Option<&crate::definitions::datatypes::Datatype>, String> {
+        Ok(None)
+    }
     fn direct_ownership(
         &self,
         _: &str,
@@ -381,6 +395,13 @@ impl<'input> InputFamily for ScopedModelInputs<'input> {
             .inputs
             .direct_resource(object, &observation)
             .map_err(|error| state.provider_error(error, Some(span)))
+    }
+    fn borrowed_datatype<'a>(
+        domains: &'a Self::Domains,
+        declaration: &DeclarationId,
+        observation: &InvocationContext<'_>,
+    ) -> std::result::Result<Option<&'a crate::definitions::datatypes::Datatype>, String> {
+        domains.inputs.datatype(declaration, observation)
     }
     fn direct_ownership(
         state: &State<'_, '_, '_, Self>,

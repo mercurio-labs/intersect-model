@@ -254,3 +254,27 @@ fn empty_split_separator_is_an_error_on_every_path() -> Result<(), String> {
     assert!(frozen_candidates(&f, "Alpha::Voltage").is_err());
     Ok(())
 }
+
+#[test]
+fn signed_division_and_remainder_agree_on_store_vm_and_direct_executor() -> Result<(), String> {
+    let text = SOURCE.replace(
+        "  fn qualified",
+        r#"  fn signed32(a:Int32, b:Int32)->Bool = a / b == -2 && a % b == -1;
+  fn signed64(a:Int64, b:Int64)->Bool = a / b == -2 && a % b == 1;
+  fn edge32(a:Int32, b:Int32)->Bool = a % b == 0;
+  fn edge64(a:Int64, b:Int64)->Bool = a % b == 0;
+  fn qualified"#,
+    );
+    let text = text.replace(
+        "|ns| filter(ns.types, |t| t.name == tail)",
+        r#"|ns| filter(ns.types, |t| t.name == tail
+            && signed32(-7, 3) && signed64(7, -3)
+            && edge32(-2147483647 - 1, -1)
+            && edge64(-9223372036854775807 - 1, -1))"#,
+    );
+    let f = fixture_from(&text)?;
+    let store = store_candidates(&f, "Alpha::Voltage")?;
+    assert_eq!(store, ["alpha_v"]);
+    assert_eq!(frozen_candidates(&f, "Alpha::Voltage")?, store);
+    Ok(())
+}

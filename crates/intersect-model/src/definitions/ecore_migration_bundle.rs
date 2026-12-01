@@ -462,7 +462,9 @@ pub(super) fn rewrite_references(
             if crate::definitions::compiler::is_pinned_standard_ecore(&document.source)
                 && !targets.contains_key(&declaration.source)
             {
-                // The standard resource keeps its source identity and fragment.
+                // The installed source is carried through unchanged. Preserve
+                // the exact fragment and use the same canonical URI as a
+                // direct reference to the standard library.
                 let (_, fragment) = href
                     .split_once('#')
                     .ok_or_else(|| fail(source, "Standard Ecore reference requires a fragment"))?;

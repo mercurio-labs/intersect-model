@@ -195,6 +195,7 @@ fn schema() -> Schema {
                 feature_declarations: BTreeMap::new(),
                 non_resolving_references: Default::default(),
                 operations: Vec::new(),
+                non_resolving_references: Default::default(),
                 name: "Item".into(),
                 abstract_type: false,
                 features,

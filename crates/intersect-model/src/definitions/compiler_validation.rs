@@ -719,8 +719,8 @@ mod tests {
             BTreeMap::new(),
             None,
             SchemaLoweringPolicy {
-                unconverted_datatypes: UnconvertedDatatypes::Strict,
                 validate_projected_operations: false,
+                retain_unconverted_datatypes: super::super::UnconvertedDatatypes::Strict,
                 move_feature_declarations: move_fields,
                 constructor_contracts: vec![],
                 reference_top: None,
@@ -940,8 +940,9 @@ mod tests {
                     BTreeMap::new(),
                     None,
                     SchemaLoweringPolicy {
-                        unconverted_datatypes: UnconvertedDatatypes::Strict,
+
                         validate_projected_operations: false,
+                        retain_unconverted_datatypes: super::super::UnconvertedDatatypes::Strict,
                         move_feature_declarations: move_fields,
                         constructor_contracts: vec![],
                         reference_top: None,

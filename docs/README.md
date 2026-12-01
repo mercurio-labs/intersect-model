@@ -6,6 +6,7 @@ for the published crate or the README's `cargo doc` command for this checkout.
 
 - [Architecture](architecture.md)
 - [Model guide](model-guide.md)
+- [EMF and Intersect Model](emf-comparison.md)
 - [Rcore guide](rcore-guide.md)
 - [Repository development](repository-development.md)
 - [Release status and roadmap](release-plan.md)

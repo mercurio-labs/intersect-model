@@ -85,9 +85,12 @@ fn fixture(
         .unwrap();
     let (resources, standard, standard_id) = resolver.resource_sets();
     let mut state = MaterializationContext {
+        follow_reference_targets: false,
+        retain_requested_enums: false,
+        retain_unconverted_datatypes: super::super::UnconvertedDatatypes::Strict,
         source_inventory: None,
         reuse_compiler_type_inputs: false,
-        unconverted_datatypes: super::super::UnconvertedDatatypes::Strict,
+
         pending_revision: None,
         progress: AssemblyProgress::Empty,
         readonly_xml: Default::default(),
@@ -1035,7 +1038,7 @@ fn owned_driver_resumes_completed_reports_without_losing_inherited_operations() 
                 crate::definitions::schema::SharedRuntimeSourceArrayTarget,
             >::default(),
             &ParserObservation::new(&operation),
-            super::super::UnconvertedDatatypes::Strict,
+            MaterializationSelection::Explicit,
         )
         .unwrap();
     assert!(

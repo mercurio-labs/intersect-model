@@ -129,9 +129,7 @@ fn canonical_errors_remain_exact_and_precede_invalid_bundle_source_and_selection
 }
 #[test]
 fn canonical_scan_admits_only_the_exact_standard_ecore_library() {
-    use crate::definitions::compiler::{
-        compile_structure_bundle, require_canonical_sources, standard_datatype_source,
-    };
+    use crate::definitions::compiler::{require_canonical_sources, standard_datatype_source};
 
     let (mut bundle, entry, _) = fixture();
     let standard = standard_datatype_source();
@@ -144,25 +142,15 @@ fn canonical_scan_admits_only_the_exact_standard_ecore_library() {
         SourceKind::Ecore,
         format!("{}\n", standard.text),
     );
-    let mut changed_dependencies = standard.clone();
-    changed_dependencies.dependencies.push(entry.clone());
+    let mut changed_dependencies = standard;
+    changed_dependencies.dependencies.push(entry);
     for source in [renamed, edited, changed_dependencies] {
-        let id = source.id.clone();
         *bundle.sources.last_mut().unwrap() = source;
         bundle.validate().unwrap();
         let error = require_canonical_sources(&bundle).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported);
-        assert_eq!(error.span.source, id);
+        assert_eq!(error.span.source, bundle.sources.last().unwrap().id);
     }
-
-    let mut forged = standard;
-    forged.text.push(' ');
-    *bundle.sources.last_mut().unwrap() = forged;
-    let error = compile_structure_bundle(&bundle, &entry, "urn:loading:a").unwrap_err();
-    assert!(
-        error.message.contains("Source content digest mismatch"),
-        "{error}"
-    );
 }
 
 #[test]

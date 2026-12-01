@@ -75,6 +75,50 @@ fn json_datatype_formatting_checks_destination_provider_and_round_trip() {
     wrong["provider"]["version"] = json!("wrong");
     assert!(registry.format_datatype(datatype, &wrong).is_err());
 }
+
+#[test]
+fn model_validation_preserves_null_positions_with_a_checked_provider() {
+    let (schema, mut model, registry, value) = fixture();
+    model.elements[0].values.insert("color".into(), Value::Null);
+    model.elements[0]
+        .values
+        .insert("colors".into(), json!([null]));
+    model.validate_with_conversions(&schema, &registry).unwrap();
+    assert!(model.validate(&schema).is_err());
+
+    let mut wrong_provider = schema.conversion_contracts[0].clone();
+    wrong_provider.provider.version = "2".into();
+    let mut other_registry = ConversionRegistry::default();
+    other_registry
+        .register_shared(
+            &schema.datatypes["RGB"],
+            std::rc::Rc::new(RgbConverter::new(wrong_provider)),
+        )
+        .unwrap();
+    assert!(
+        model
+            .validate_with_conversions(&schema, &other_registry)
+            .unwrap_err()
+            .contains("compiled schema contract")
+    );
+
+    model.elements[0]
+        .values
+        .insert("colors".into(), json!([null, value]));
+    model.validate_with_conversions(&schema, &registry).unwrap();
+    assert!(model.elements[0].values["colors"][0].is_null());
+
+    model.elements[0]
+        .values
+        .insert("colors".into(), json!([null, null]));
+    assert!(
+        model
+            .validate_with_conversions(&schema, &registry)
+            .unwrap_err()
+            .contains("Duplicate value")
+    );
+}
+
 fn fixture() -> (Schema, Model, ConversionRegistry<'static>, Value) {
     let input = bundle();
     let id = declaration();

@@ -43,13 +43,17 @@ fn lower_scoped(
     let mut aliases = std::collections::BTreeMap::new();
     for declaration in &doc.declarations {
         if let Declaration::ModelImport { namespace, alias } = &declaration.value {
-            if namespace.value != schema.uri
-                && (!imported_models
-                    || !schema
-                        .declarations
-                        .values()
-                        .any(|declaration| declaration.namespace == namespace.value))
-            {
+            let selected_import = imported_models
+                && (schema
+                    .declarations
+                    .values()
+                    .any(|declaration| declaration.namespace == namespace.value)
+                    || (namespace.value == crate::definitions::ecore::ECORE
+                        && schema.datatypes.values().any(|datatype| {
+                            &datatype.declaration().source
+                                == super::compiler::standard_datatype_source_id()
+                        })));
+            if namespace.value != schema.uri && !selected_import {
                 return Err(vec![Diagnostic::new(
                     "rcore_behavior",
                     declaration.span.start,

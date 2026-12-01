@@ -689,12 +689,30 @@ impl<I: super::inputs::InputFamily> State<'_, '_, '_, I> {
             return Err(self.invalid("Nominal registry source changed", span));
         }
         if I::BORROWED {
-            if !matches!(self.type_node(ty)?, TypeNode::Model(_)) {
-                return Err(self.error(
+            let unsupported = || {
+                self.error(
                     ExecutionErrorKind::Unsupported,
                     "Borrowed operation does not activate datatype providers",
                     span,
-                ));
+                )
+            };
+            match self.type_node(ty)? {
+                TypeNode::Model(_) => {}
+                TypeNode::Datatype(declaration) => {
+                    if !self.data.datatypes.contains_key(&ty) {
+                        let datatype =
+                            I::borrowed_datatype(&self.data.domains, declaration, observation)
+                                .map_err(|error| self.provider_error(error, span))?
+                                .ok_or_else(unsupported)?;
+                        crate::definitions::retained_storage::reserve_serialized(
+                            datatype,
+                            observation,
+                        )
+                        .map_err(|error| self.provider_error(error, span))?;
+                        self.data.datatypes.insert(ty, datatype.clone());
+                    }
+                }
+                _ => return Err(unsupported()),
             }
             crate::definitions::retained_storage::reserve_serialized(
                 self.type_node(ty)?,

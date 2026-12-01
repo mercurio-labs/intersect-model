@@ -1295,6 +1295,9 @@ impl<'source> ReportPreparation<'source> {
                     "Materialization type budget exceeded",
                 ));
             }
+            if context.retain_requested_enumeration(&ty)? {
+                return Ok(false);
+            }
             self.member_name = Some(name);
             self.member_preparation = Some(RuntimeMembersPreparation::begin(
                 resolver,
@@ -1382,6 +1385,42 @@ impl<'source> ReportPreparation<'source> {
                 "Missing prepared report",
             )
         })?;
+        if context.state.follow_reference_targets {
+            let top = crate::definitions::schema::eobject_reference_top_declaration_ref().map_err(
+                |message| ImportError::new(ErrorKind::InvalidDefinition, fallback, message),
+            )?;
+            for ty in active.report.members.iter().flat_map(|member| {
+                member
+                    .signatures
+                    .iter()
+                    .flat_map(|signature| &signature.specialized)
+            }) {
+                context
+                    .observation
+                    .work(1, &active.report.declaration_span.source)?;
+                let Some(declaration) = definition_id(ty) else {
+                    continue;
+                };
+                if declaration == top
+                    || required_ref(context.xml_read(declaration)?.as_ref(), "xsi:type")?
+                        != "ecore:EClass"
+                {
+                    continue;
+                }
+                let target = context.runtime_type(
+                    ty,
+                    &active.report.declaration_span.source,
+                    |message| {
+                        ImportError::new(
+                            ErrorKind::Unsupported,
+                            &active.report.declaration_span,
+                            message,
+                        )
+                    },
+                )?;
+                enqueue_type(target, &mut self.pending, &mut self.discovered, fallback)?;
+            }
+        }
         context.state.types.insert(active.name, active.report);
         self.phase = ReportPreparationPhase::Next;
         Ok(false)
@@ -1629,10 +1668,12 @@ enum AssemblyProgress<'a> {
     },
 }
 struct MaterializationContext<'a> {
+    follow_reference_targets: bool,
+    retain_requested_enums: bool,
+    retain_unconverted_datatypes: super::UnconvertedDatatypes,
     source_inventory:
         Option<Box<crate::definitions::generic_resolution::SourceInventoryPreparation<'a>>>,
     reuse_compiler_type_inputs: bool,
-    unconverted_datatypes: super::UnconvertedDatatypes,
     pending_revision: Option<Box<PendingRevisionPublication<'a>>>,
     progress: AssemblyProgress<'a>,
     readonly_xml: std::cell::RefCell<BTreeMap<DeclarationId, std::rc::Rc<Xml>>>,
@@ -1893,6 +1934,40 @@ impl Context<'_, '_> {
             namespace: required(&package, "nsURI")?,
         })
     }
+    fn retain_requested_enumeration(&mut self, ty: &RuntimeType) -> Result<bool, ImportError> {
+        let Type::Classifier {
+            declaration,
+            arguments,
+            raw: false,
+        } = ty.expression()
+        else {
+            return Ok(false);
+        };
+        if !arguments.is_empty() || declaration.source == *self.state.standard_id {
+            return Ok(false);
+        }
+        let is_enum = self.state.resources.node(declaration).is_ok_and(|node| {
+            node.name.local == "eClassifiers"
+                && node.attributes.iter().any(|attribute| {
+                    attribute.name.namespace.as_deref() == Some(crate::definitions::ecore::XSI)
+                        && attribute.name.local == "type"
+                        && attribute.type_name.as_ref().is_some_and(|kind| {
+                            kind.namespace.as_deref() == Some(crate::definitions::ecore::ECORE)
+                                && kind.local == "EEnum"
+                        })
+                })
+        });
+        if !is_enum {
+            return Ok(false);
+        }
+        // Use the ordinary enum importer and type key for both schema roots
+        // and enum targets of model attributes.
+        let location = self.xml_header(declaration)?;
+        self.target(ty.expression(), &location)?;
+        self.state.retain_requested_enums = true;
+        Ok(true)
+    }
+
     fn target(&mut self, ty: &Type, at: &Xml) -> Result<String, ImportError> {
         let closed = self
             .observation
@@ -2519,9 +2594,18 @@ fn materialize_context_with_inputs_observed(
         parsed,
         &mut OwnedAlternatives,
         observation,
-        super::UnconvertedDatatypes::Strict,
+        MaterializationSelection::Explicit,
     )
 }
+
+#[derive(Clone, Copy)]
+enum MaterializationSelection {
+    Explicit,
+    Package,
+    PackageClosure,
+    PackageWithDeferredOpaqueAttributes,
+}
+
 fn materialize_context_with_storage_observed<P: AlternativeStorage>(
     bundle: &DefinitionBundle,
     requested: &[RuntimeType],
@@ -2529,7 +2613,7 @@ fn materialize_context_with_storage_observed<P: AlternativeStorage>(
     parsed: Option<ResourceSet>,
     storage: &mut P,
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
-    unconverted_datatypes: super::UnconvertedDatatypes,
+    selection: MaterializationSelection,
 ) -> Result<crate::definitions::schema::SchemaRepresentation<P::Target>, ImportError> {
     let InitializedMaterialization {
         resolver,
@@ -2537,7 +2621,16 @@ fn materialize_context_with_storage_observed<P: AlternativeStorage>(
         fallback,
     } = initialize_materialization::<P>(bundle, requested, conversions, parsed, observation)?;
     let mut state = new_materialization_context(bundle, &resolver, observation)?;
-    state.unconverted_datatypes = unconverted_datatypes;
+    state.follow_reference_targets = matches!(selection, MaterializationSelection::PackageClosure);
+    state.retain_unconverted_datatypes = match selection {
+        MaterializationSelection::Explicit => super::UnconvertedDatatypes::Strict,
+        MaterializationSelection::Package | MaterializationSelection::PackageClosure => {
+            super::UnconvertedDatatypes::TransientAndOperations
+        }
+        MaterializationSelection::PackageWithDeferredOpaqueAttributes => {
+            super::UnconvertedDatatypes::DeferredAttributes
+        }
+    };
     materialize_prepared_context(
         &mut state,
         inventory,
@@ -2634,9 +2727,11 @@ fn new_materialization_context<'source>(
     let (resources, standard, standard_source_id) = resolver.resource_sets();
     observation.work(0, standard_source_id)?;
     Ok(MaterializationContext {
+        follow_reference_targets: false,
+        retain_requested_enums: false,
+        retain_unconverted_datatypes: super::UnconvertedDatatypes::Strict,
         source_inventory: None,
         reuse_compiler_type_inputs: false,
-        unconverted_datatypes: super::UnconvertedDatatypes::Strict,
         pending_revision: None,
         progress: AssemblyProgress::Empty,
         readonly_xml: Default::default(),
@@ -2929,14 +3024,20 @@ fn begin_classed_publication<'source, A: crate::definitions::schema::RuntimeAlte
     }
     let revision = materialization_revision(
         bundle,
-        context.state.types.keys(),
+        context.state.types.keys().chain(
+            context
+                .state
+                .enums
+                .keys()
+                .filter(|_| context.state.retain_requested_enums),
+        ),
         &root.opening,
         observation,
     )?;
     let output_inputs = Some((
         revision,
         SchemaLoweringPolicy {
-            unconverted_datatypes: context.state.unconverted_datatypes,
+            retain_unconverted_datatypes: context.state.retain_unconverted_datatypes,
             validate_projected_operations: false,
             move_feature_declarations: context.state.reuse_compiler_type_inputs,
             constructor_contracts: resolver.consumed_constructor_contracts(),
@@ -3975,8 +4076,8 @@ fn begin_owned_materialization(
         entry_source,
         namespace,
         &observation,
-        None,
         observe_inventory,
+        requested,
     ) {
         Ok(value) => value,
         Err(error) => {
@@ -4704,6 +4805,7 @@ pub(super) fn materialize_structure_selection_with_limits(
         observation,
         imports,
         true,
+        selected.materialized_types,
     )?;
     selection.allow_deferred_opaque_attributes = allow_deferred_opaque_attributes;
     materialize_selected_with_storage(
@@ -4715,11 +4817,15 @@ pub(super) fn materialize_structure_selection_with_limits(
         &mut OwnedAlternatives,
         observation,
         selection,
+        false,
     )
 }
 
 /// Materialize a checked package selection without requiring grammar or semantic sources.
-/// This uses the same reachable resources, namespace and revision as package compilation.
+/// The entry package supplies the namespace and identity. Each requested
+/// runtime class can select an additional exact source and its dependencies.
+/// Reference resolution still uses the dependencies declared by each source.
+/// Retain unconverted operation types and unset optional transient host values.
 pub fn materialize_runtime_bundle(
     bundle: &DefinitionBundle,
     entry_source: &crate::definitions::bundle::SourceId,
@@ -4749,6 +4855,47 @@ pub fn materialize_runtime_bundle_with_limits(
     conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
     limits: crate::definitions::ecore::ParseLimits,
 ) -> Result<Schema, ImportError> {
+    materialize_runtime_bundle_with_selection(
+        bundle,
+        entry_source,
+        namespace,
+        requested,
+        conversions,
+        limits,
+        false,
+    )
+}
+
+/// Materialize checked roots and the transitive classifier targets of their
+/// reference and operation signatures. Uses the existing type-discovery limit.
+pub fn materialize_runtime_bundle_closure_with_limits(
+    bundle: &DefinitionBundle,
+    entry_source: &crate::definitions::bundle::SourceId,
+    namespace: &str,
+    roots: &[RuntimeType],
+    conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    limits: crate::definitions::ecore::ParseLimits,
+) -> Result<Schema, ImportError> {
+    materialize_runtime_bundle_with_selection(
+        bundle,
+        entry_source,
+        namespace,
+        roots,
+        conversions,
+        limits,
+        true,
+    )
+}
+
+fn materialize_runtime_bundle_with_selection(
+    bundle: &DefinitionBundle,
+    entry_source: &crate::definitions::bundle::SourceId,
+    namespace: &str,
+    requested: &[RuntimeType],
+    conversions: Option<&crate::definitions::conversion::ConversionRegistry<'_>>,
+    limits: crate::definitions::ecore::ParseLimits,
+    follow_reference_targets: bool,
+) -> Result<Schema, ImportError> {
     resource_compiler::require_canonical_sources(bundle)?;
     let context = crate::definitions::conversion::InvocationContext::default();
     let observation = crate::definitions::ecore::ParserObservation::new(&context);
@@ -4767,6 +4914,7 @@ pub fn materialize_runtime_bundle_with_limits(
         &observation,
         None,
         false,
+        requested,
     )?;
     materialize_selected_with_storage(
         bundle,
@@ -4777,6 +4925,7 @@ pub fn materialize_runtime_bundle_with_limits(
         &mut OwnedAlternatives,
         &observation,
         selection,
+        follow_reference_targets,
     )
 }
 /// Observe resource admission, package selection and selected source copying.
@@ -4965,8 +5114,14 @@ fn materialize_runtime_bundle_context_with_storage<P: AlternativeStorage>(
     storage: &mut P,
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
 ) -> Result<crate::definitions::schema::SchemaRepresentation<P::Target>, ImportError> {
-    let selection =
-        select_materialization_inputs(bundle, entry_source, namespace, observation, None)?;
+    let selection = select_materialization_inputs_with_cursor_policy(
+        bundle,
+        entry_source,
+        namespace,
+        observation,
+        false,
+        requested,
+    )?;
     materialize_selected_with_storage(
         bundle,
         entry_source,
@@ -4976,6 +5131,7 @@ fn materialize_runtime_bundle_context_with_storage<P: AlternativeStorage>(
         storage,
         observation,
         selection,
+        false,
     )
 }
 
@@ -4990,6 +5146,7 @@ fn materialize_selected_with_storage<P: AlternativeStorage>(
     storage: &mut P,
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
     selection: SelectedMaterialization,
+    follow_reference_targets: bool,
 ) -> Result<crate::definitions::schema::SchemaRepresentation<P::Target>, ImportError> {
     let selected = selection.subset.as_ref().unwrap_or(bundle);
     let mut schema = materialize_context_with_storage_observed(
@@ -4999,10 +5156,12 @@ fn materialize_selected_with_storage<P: AlternativeStorage>(
         selection.resources,
         storage,
         observation,
-        if selection.allow_deferred_opaque_attributes {
-            super::UnconvertedDatatypes::DeferredAttributes
+        if follow_reference_targets {
+            MaterializationSelection::PackageClosure
+        } else if selection.allow_deferred_opaque_attributes {
+            MaterializationSelection::PackageWithDeferredOpaqueAttributes
         } else {
-            super::UnconvertedDatatypes::Package
+            MaterializationSelection::Package
         },
     )?;
     finish_materialization_selection(
@@ -5020,29 +5179,13 @@ struct SelectedMaterialization {
     resources: Option<ResourceSet>,
     subset: Option<DefinitionBundle>,
 }
-fn select_materialization_inputs(
-    bundle: &DefinitionBundle,
-    entry_source: &crate::definitions::bundle::SourceId,
-    namespace: &str,
-    observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
-    package_imports: Option<resource_compiler::DeclarationSelection<'_>>,
-) -> Result<SelectedMaterialization, ImportError> {
-    select_materialization_inputs_with_cursor_policy(
-        bundle,
-        entry_source,
-        namespace,
-        observation,
-        package_imports,
-        false,
-    )
-}
 fn select_materialization_inputs_with_cursor_policy(
     bundle: &DefinitionBundle,
     entry_source: &crate::definitions::bundle::SourceId,
     namespace: &str,
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
-    package_imports: Option<resource_compiler::DeclarationSelection<'_>>,
     borrowed_cursors: bool,
+    requested: &[RuntimeType],
 ) -> Result<SelectedMaterialization, ImportError> {
     resource_compiler::require_canonical_sources(bundle)?;
     let (resources, entry, reachable) = if borrowed_cursors {
@@ -5062,8 +5205,9 @@ fn select_materialization_inputs_with_cursor_policy(
         entry_source,
         (resources, entry, reachable),
         observation,
-        package_imports,
+        None,
         false,
+        requested,
     )
 }
 fn finish_materialization_input_selection(
@@ -5077,9 +5221,44 @@ fn finish_materialization_input_selection(
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
     package_imports: Option<resource_compiler::DeclarationSelection<'_>>,
     reuse_subset: bool,
+    requested: &[RuntimeType],
 ) -> Result<SelectedMaterialization, ImportError> {
-    let (mut resources, entry, reachable) = selected;
+    let (mut resources, entry, mut reachable) = selected;
+    let original_resource_count = reachable.len();
+    // An explicit runtime classifier selects its own exact source. The
+    // primary package still supplies schema identity, and no source gains
+    // permission to reference a resource absent from its own dependencies.
+    for ty in requested.iter().take(1024) {
+        let Type::Classifier { declaration, .. } = ty.expression() else {
+            continue;
+        };
+        let source = &declaration.source;
+        if !reachable.contains(source) && resources.document(source).is_ok() {
+            observation.work(1, source)?;
+            observation.serialized(source, source)?;
+            observation.reserve(128, source)?;
+            reachable.insert(source.clone());
+        }
+    }
+    let expanded = if reachable.len() != original_resource_count {
+        Some(resource_compiler::complete_dependencies(
+            bundle,
+            &reachable,
+            observation,
+        )?)
+    } else {
+        None
+    };
     if let Some(imports) = package_imports {
+        if let Some(expanded) = &expanded {
+            for id in expanded {
+                if resources.document(id).is_ok() && !reachable.contains(id) {
+                    observation.serialized(id, id)?;
+                    observation.reserve(128, id)?;
+                    reachable.insert(id.clone());
+                }
+            }
+        }
         resource_compiler::retain_declarations(&resources, &reachable, imports, observation)?;
     }
     let document = resources.document(&entry.source).map_err(|e| {
@@ -5098,7 +5277,9 @@ fn finish_materialization_input_selection(
         .map_err(|e| ImportError::new(ErrorKind::InvalidDefinition, &document.root.span, e))?;
     let root =
         Xml::header_from_node_at_observed(node, &document.source.text, entry.path, observation)?;
-    let reachable = if document.source.kind == SourceKind::Rcore {
+    let reachable = if let Some(expanded) = expanded {
+        std::borrow::Cow::Owned(expanded)
+    } else if document.source.kind == SourceKind::Rcore {
         std::borrow::Cow::Owned(resource_compiler::complete_dependencies(
             bundle,
             &reachable,
@@ -5643,9 +5824,11 @@ mod readonly_xml_controls {
     ) -> MaterializationContext<'a> {
         let (resources, standard, standard_id) = resolver.resource_sets();
         MaterializationContext {
+            follow_reference_targets: false,
+            retain_requested_enums: false,
+            retain_unconverted_datatypes: super::UnconvertedDatatypes::Strict,
             source_inventory: None,
             reuse_compiler_type_inputs: false,
-            unconverted_datatypes: super::UnconvertedDatatypes::Strict,
             pending_revision: None,
             progress: AssemblyProgress::Empty,
             readonly_xml: Default::default(),
@@ -5909,6 +6092,59 @@ mod readonly_xml_controls {
         assert_eq!(run(baseline.1, None).0, Ok(()));
         assert_eq!(source, bundle.sources[0]);
     }
+    #[test]
+    fn explicit_runtime_enumeration_is_retained_without_a_model_attribute() {
+        use crate::definitions::bundle::{DefinitionSource, NamespaceBinding, SourceKind};
+        let source = DefinitionSource::new(
+            "memory:palette.rcore",
+            SourceKind::Rcore,
+            r#"rcore 1; package palette version "1";
+              metamodel "urn:palette" prefix palette {
+                class Document { attr name: String [0,1]; }
+                enum Tone { Red=0 literal "!red"; Blue=1 literal "!blue"; }
+                enum Unused { Default=0; }
+              }"#,
+        );
+        let bundle = DefinitionBundle {
+            version: 1,
+            sources: vec![source.clone()],
+            namespaces: vec![NamespaceBinding {
+                namespace: "urn:palette".into(),
+                source: source.id.clone(),
+            }],
+        };
+        let resources = ResourceSet::new(&bundle).unwrap();
+        let declaration = |name| {
+            resources
+                .resolve(&source.id, &format!("urn:palette#//{name}"))
+                .unwrap()
+        };
+        let requested = |name| {
+            RuntimeType::new(Type::Classifier {
+                declaration: declaration(name),
+                arguments: Vec::new(),
+                raw: false,
+            })
+            .unwrap()
+        };
+        let document = requested("Document");
+        let tone = requested("Tone");
+        let compile = |requested: &[RuntimeType]| {
+            materialize_runtime_bundle(&bundle, &source.id, "urn:palette", requested, None).unwrap()
+        };
+        let plain = compile(std::slice::from_ref(&document));
+        let with_enum = compile(&[document.clone(), tone.clone()]);
+        assert_eq!(with_enum, compile(&[tone, document]));
+        assert_eq!(with_enum.classes, plain.classes);
+        assert_ne!(with_enum.revision, plain.revision);
+        assert!(plain.enumerations.is_empty());
+        assert_eq!(with_enum.enumerations.len(), 1);
+        let (key, enumeration) = with_enum.enumerations.iter().next().unwrap();
+        assert_eq!(enumeration.declaration(), &declaration("Tone"));
+        assert!(enumeration.parse("!blue").is_ok());
+        assert_eq!(with_enum.declarations[key].name, "Tone");
+    }
+
     #[test]
     fn full_readonly_xml_preserves_foreign_children_without_caching_lookup_errors() {
         let bundle = fixture(true);

@@ -20,6 +20,63 @@ fn enum_numeric_values_use_shared_unicode_eint_lexical_rules() {
     }
 }
 
+#[test]
+fn reflective_feature_defaults_match_pinned_ecore() {
+    use intersect_model::definitions::{
+        ecore::{FeatureDefaultType, feature_default_value},
+        scalars::Builtin,
+    };
+    use serde_json::{Value, json};
+
+    for (datatype, upper, literal, expected) in [
+        (Builtin::EInt, 1, None, json!(0)),
+        (Builtin::EIntegerObject, 1, None, Value::Null),
+        (Builtin::EInt, 1, Some("42"), json!(42)),
+        (Builtin::EInt, 1, Some("invalid"), Value::Null),
+        (Builtin::EInt, -1, None, Value::Null),
+        (Builtin::EInt, -1, Some("42"), json!(42)),
+        (Builtin::EString, 1, Some(""), json!("")),
+        (Builtin::EInt, 0, None, json!(0)),
+    ] {
+        assert_eq!(
+            feature_default_value(FeatureDefaultType::Builtin(datatype), upper, literal, None)
+                .unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        feature_default_value(FeatureDefaultType::NoDatatype, 1, Some("42"), None).unwrap(),
+        Value::Null
+    );
+
+    let (bundle, id) = input(
+        "",
+        "<eLiterals name='FIRST' value='7' literal='first'/><eLiterals name='SECOND' literal='second'/>",
+    );
+    let enumeration = import_enum_bundle(&bundle, &id).unwrap();
+    for (literal, expected) in [(None, "first"), (Some("second"), "second")] {
+        let default = feature_default_value(
+            FeatureDefaultType::Enumeration(&enumeration),
+            1,
+            literal,
+            None,
+        )
+        .unwrap();
+        let default = serde_json::from_value(default).unwrap();
+        assert_eq!(enumeration.format(&default).unwrap(), expected);
+    }
+    assert_eq!(
+        feature_default_value(
+            FeatureDefaultType::Enumeration(&enumeration),
+            1,
+            Some("FIRST"),
+            None,
+        )
+        .unwrap(),
+        Value::Null
+    );
+}
+
 fn input(attributes: &str, body: &str) -> (DefinitionBundle, DeclarationId) {
     let source = DefinitionSource::new(
         "file:///enums.ecore",

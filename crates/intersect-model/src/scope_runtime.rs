@@ -167,6 +167,7 @@ struct Authority<'a, 'caller> {
     read: &'a dyn ScopeRead,
     work: &'a BorrowedBindingWork<'caller>,
     limits: &'a ExecutionLimits,
+    admits_datatypes: bool,
     failed: Cell<bool>,
     failure: RefCell<Option<ScopeError>>,
     visited: RefCell<BTreeSet<String>>,
@@ -181,9 +182,27 @@ struct Authority<'a, 'caller> {
 #[derive(Default)]
 struct UniqueRead {
     values: HashSet<Value>,
+    reserved_values: usize,
     last: Option<Value>,
     next: usize,
     complete: bool,
+}
+impl UniqueRead {
+    fn reserve_value_slot(&mut self, observation: &InvocationContext<'_>) -> Result<(), String> {
+        if self.values.len() == self.reserved_values {
+            // Charge each new table before allocation on a portable growth schedule.
+            let next_capacity = self.reserved_values.saturating_mul(2).max(1);
+            let bytes = next_capacity
+                .checked_mul(crate::definitions::retained_storage::RETAINED_NODE_BYTES)
+                .ok_or("Scope unique-input storage size overflow")?;
+            observation.retain_storage(bytes)?;
+            self.values
+                .try_reserve(next_capacity - self.values.len())
+                .map_err(|_| "Scope unique-input allocation failed")?;
+            self.reserved_values = next_capacity;
+        }
+        Ok(())
+    }
 }
 impl<'schema> Authority<'schema, '_> {
     fn prepared_schema(
@@ -336,11 +355,7 @@ impl<'schema> Authority<'schema, '_> {
                     // matching FeatureShape; this is input rejection, not dedup.
                     crate::definitions::retained_storage::reserve_serialized(value, observation)?;
                     crate::definitions::retained_storage::reserve_serialized(value, observation)?;
-                    observation.retain_storage(128usize.saturating_mul(1 + state.values.len()))?;
-                    state
-                        .values
-                        .try_reserve(1)
-                        .map_err(|_| "Scope unique-input allocation failed")?;
+                    state.reserve_value_slot(observation)?;
                     state.values.insert(value.clone());
                     state.last = Some(value.clone());
                     state.next = state
@@ -408,6 +423,21 @@ impl BorrowedInputAuthority for Authority<'_, '_> {
         }
         self.check(observation)?;
         Ok(uri.map(str::to_owned))
+    }
+    fn datatype(
+        &self,
+        declaration: &DeclarationId,
+        observation: &InvocationContext<'_>,
+    ) -> Result<Option<&crate::definitions::datatypes::Datatype>, String> {
+        if self.admits_datatypes {
+            for datatype in self.schema.datatypes.values() {
+                observation.work(1)?;
+                if datatype.declaration() == declaration && datatype.application().is_none() {
+                    return Ok(Some(datatype));
+                }
+            }
+        }
+        Ok(None)
     }
     fn direct_ownership(
         &self,
@@ -597,6 +627,7 @@ fn with_read_session<T>(
     limits: &ExecutionLimits,
     work: &BorrowedBindingWork<'_>,
     arguments: &[ValueWire],
+    admits_datatypes: bool,
     finish: impl FnOnce(&Authority<'_, '_>, ValueWire) -> Result<T, ScopeError>,
 ) -> Result<T, ScopeError> {
     let observation = work.observer();
@@ -605,6 +636,7 @@ fn with_read_session<T>(
         read,
         work,
         limits,
+        admits_datatypes,
         failed: Cell::new(false),
         failure: RefCell::new(None),
         visited: RefCell::new(BTreeSet::new()),
@@ -696,6 +728,7 @@ pub fn evaluate_getter(
             limits,
             work,
             &arguments,
+            true,
             |authority, value| {
                 if value.ty != entry.result {
                     return Err(ScopeError::InvalidInput(
@@ -786,6 +819,7 @@ pub(crate) fn evaluate_read_function(
             limits,
             work,
             &values,
+            false,
             |authority, value| {
                 if value.ty != entry.result {
                     return Err(ScopeError::InvalidInput(
@@ -997,6 +1031,7 @@ pub fn evaluate(
             limits,
             work,
             &arguments,
+            false,
             |authority, value| {
                 let DataWire::Collection(values) = value.data else {
                     return Err(ScopeError::InvalidInput(

@@ -365,6 +365,7 @@ pub struct ConversionRegistry<'a> {
     compilation_dependencies: std::collections::BTreeSet<DeclarationId>,
     providers: BTreeMap<DeclarationId, Registration<'a>>,
 }
+
 /// Convert a built-in lexical value using the date policy, when installed.
 pub fn parse_builtin(
     codec: Builtin,
@@ -415,6 +416,7 @@ impl<'a> ConversionRegistry<'a> {
         self.date_policy = Some((policy, zones));
         self
     }
+
     pub fn observation_copy_bytes(
         &self,
         max: usize,

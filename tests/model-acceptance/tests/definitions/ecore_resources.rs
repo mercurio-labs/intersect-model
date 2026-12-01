@@ -211,6 +211,68 @@ fn duplicate_ids_and_ambiguous_named_segments_never_choose_a_first_match() {
 }
 
 #[test]
+fn named_operation_fragments_select_the_emf_overload_and_its_type_parameter() {
+    let input = source(
+        "memory:/operations.ecore",
+        &package(
+            "operations",
+            "urn:operations",
+            r##"<eClassifiers xsi:type="e:EClass" name="Visitor">
+              <eOperations name="accept">
+                <eGenericType eTypeParameter="#//Visitor/accept/Result"/>
+                <eTypeParameters name="Result"/>
+              </eOperations>
+              <eOperations name="accept">
+                <eGenericType eTypeParameter="#//Visitor/accept.1/Result"/>
+                <eTypeParameters name="Parameter"/>
+                <eTypeParameters name="Result"/>
+                <eParameters name="value">
+                  <eGenericType eTypeParameter="#//Visitor/accept.1/Parameter"/>
+                </eParameters>
+              </eOperations>
+              <eOperations name="literal.1"/>
+            </eClassifiers>
+            <eClassifiers xsi:type="e:EClass" name="Mixed">
+              <eStructuralFeatures xsi:type="e:EAttribute" name="shared"/>
+              <eOperations name="shared"/>
+              <eTypeParameters name="shared"/>
+              <eOperations name="shared"><eParameters name="value"/></eOperations>
+            </eClassifiers>"##,
+        ),
+    );
+    let set = ResourceSet::new(&bundle(vec![input.clone()])).unwrap();
+    let resolve = |fragment| set.resolve(&input.id, fragment).unwrap();
+    for (named, structural) in [
+        (
+            "#//Visitor/accept/Result",
+            "#//Visitor/@eOperations.0/@eTypeParameters.0",
+        ),
+        (
+            "#//Visitor/accept.0/Result",
+            "#//Visitor/@eOperations.0/@eTypeParameters.0",
+        ),
+        (
+            "#//Visitor/accept.1/Result",
+            "#//Visitor/@eOperations.1/@eTypeParameters.1",
+        ),
+        ("#//Visitor/literal%2E1", "#//Visitor/@eOperations.2"),
+        ("#//Mixed/shared", "#//Mixed/@eTypeParameters.0"),
+        ("#//Mixed/shared.1", "#//Mixed/@eOperations.0"),
+        ("#//Mixed/shared.2", "#//Mixed/@eOperations.1"),
+        ("#//Mixed/shared.3", "#//Mixed/@eStructuralFeatures.0"),
+    ] {
+        assert_eq!(resolve(named), resolve(structural), "{named}");
+    }
+    for fragment in [
+        "#//Visitor/accept.2",
+        "#//Visitor/accept.-1",
+        "#//Visitor/literal.1",
+    ] {
+        assert!(set.resolve(&input.id, fragment).is_err(), "{fragment}");
+    }
+}
+
+#[test]
 fn pinned_upstream_package_indexes_retain_their_exact_documents() {
     for text in [
         include_str!(
@@ -225,6 +287,84 @@ fn pinned_upstream_package_indexes_retain_their_exact_documents() {
         assert_eq!(set.document(&a.id).unwrap().source, a);
         assert!(!set.packages(&a.id).unwrap().is_empty());
     }
+}
+
+#[test]
+fn standard_ecore_workspace_uri_requires_an_exact_dependency() {
+    use intersect_model::definitions::compiler::standard_datatype_source;
+
+    let standard = standard_datatype_source();
+    let workspace = "platform:/resource/org.eclipse.emf.ecore/model/Ecore.ecore";
+    let href = format!("{workspace}#//EPackage");
+    let mut importer = source(
+        "memory:/importer.ecore",
+        &package("p", "urn:p", &class("P")),
+    );
+    let undeclared = ResourceSet::new(&bundle(vec![standard.clone(), importer.clone()])).unwrap();
+    assert!(undeclared.resolve(&importer.id, &href).is_err());
+
+    importer.dependencies.push(standard.id.clone());
+    let set = ResourceSet::new(&bundle(vec![standard.clone(), importer.clone()])).unwrap();
+    let target = set.resolve(&importer.id, &href).unwrap();
+    assert_eq!(target.source, standard.id);
+    assert_eq!(
+        target,
+        set.resolve(
+            &importer.id,
+            "http://www.eclipse.org/emf/2002/Ecore#//EPackage"
+        )
+        .unwrap()
+    );
+
+    let local = source(
+        workspace,
+        &package("local", "urn:local", &class("EPackage")),
+    );
+    importer.dependencies.push(local.id.clone());
+    let set = ResourceSet::new(&bundle(vec![standard, local.clone(), importer.clone()])).unwrap();
+    assert_eq!(set.resolve(&importer.id, &href).unwrap().source, local.id);
+}
+
+#[test]
+fn unchanged_xtext_metamodel_migrates_with_pinned_ecore_dependency() {
+    use intersect_model::{
+        definitions::compiler::standard_datatype_source, migration::migrate_ecore_bundle,
+    };
+
+    let standard = standard_datatype_source();
+    let mut xtext = source(
+        "memory:/org/eclipse/xtext/Xtext.ecore",
+        include_str!(
+            "../../../../fixtures/definition-conformance/upstream/xtext/org/eclipse/xtext/Xtext.ecore"
+        ),
+    );
+    xtext.dependencies.push(standard.id.clone());
+    let original = bundle(vec![standard.clone(), xtext.clone()]);
+    let targets = [(
+        xtext.id.clone(),
+        "memory:/org/eclipse/xtext/Xtext.rcore".into(),
+    )]
+    .into();
+    let report = migrate_ecore_bundle(original.clone(), &targets).unwrap();
+    let mapping = report.selection_remapping(&original).unwrap();
+    assert_eq!(report.original, original);
+    assert_eq!(report.reports.len(), 1);
+    let converted = mapping.converted();
+    assert_eq!(converted.source(&standard.id).unwrap(), &standard);
+    let migrated = converted
+        .source(&mapping.source_id(&xtext.id).unwrap())
+        .unwrap();
+    assert_eq!(migrated.dependencies, [standard.id.clone()]);
+    let resources = ResourceSet::new(converted).unwrap();
+    for target in ["EPackage", "EClassifier", "EEnumLiteral"] {
+        let href = format!("http://www.eclipse.org/emf/2002/Ecore#//{target}");
+        assert_eq!(
+            resources.resolve(&migrated.id, &href).unwrap().source,
+            standard.id
+        );
+        assert!(migrated.text.contains(&format!("{href}\"")));
+    }
+    assert!(migrated.text.contains("attr name: EString"));
 }
 
 #[test]

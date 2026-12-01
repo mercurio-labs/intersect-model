@@ -365,6 +365,7 @@ impl std::fmt::Display for MetadataDriverError {
 }
 // Source-dependent queries borrow any conversion registry in the driver, never
 // in the pure AST future or its query replies.
+// Model-feature sources keep the original independent default source policy.
 pub(super) struct MetadataDriver<'a> {
     bundle: &'a DefinitionBundle,
     conversions: Option<&'a crate::definitions::conversion::ConversionRegistry<'a>>,

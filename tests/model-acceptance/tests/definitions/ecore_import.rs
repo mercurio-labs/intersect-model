@@ -105,6 +105,97 @@ fn namespace_spoofing_and_duplicate_expanded_attributes_fail() {
 }
 
 #[test]
+fn eclass_host_type_names_preserve_declarative_identity() {
+    use intersect_model::api::ModelEdit;
+
+    let text = r##"<ecore:EPackage xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" name="test" nsURI="urn:test">
+      <eClassifiers xsi:type="ecore:EClass" name="Entry" instanceClassName="java.util.Map$Entry">
+        <eStructuralFeatures xsi:type="ecore:EAttribute" name="key"
+            eType="ecore:EDataType http://www.eclipse.org/emf/2002/Ecore#//EString"/>
+        <eStructuralFeatures xsi:type="ecore:EAttribute" name="value"
+            eType="ecore:EDataType http://www.eclipse.org/emf/2002/Ecore#//EString"/>
+      </eClassifiers>
+      <eClassifiers xsi:type="ecore:EClass" name="Other" instanceClassName="java.util.Map$Entry"/>
+      <eClassifiers xsi:type="ecore:EClass" name="Derived" eSuperTypes="#//Entry"
+          instanceTypeName="example.Missing&lt;java.lang.String&gt;"/>
+    </ecore:EPackage>"##;
+    let rcore = intersect_model_acceptance::migrate_model_fixture(text).unwrap();
+    let package = intersect_model::compile_rcore(&rcore).unwrap();
+    assert_eq!(package.sources().sources[0].text, rcore);
+    assert!(rcore.contains(r#"instanceClass "java.util.Map$Entry""#));
+    assert!(rcore.contains(r#"instanceType "example.Missing<java.lang.String>""#));
+
+    let schema = package.schema();
+    let entry = schema.language_class_key("Entry").unwrap();
+    let other = schema.language_class_key("Other").unwrap();
+    let derived = schema.language_class_key("Derived").unwrap();
+    assert_ne!(schema.identity(entry), schema.identity(other));
+    assert_eq!(schema.feature_owner(derived, "key").unwrap(), entry);
+    assert!(schema.effective_feature(other, "key").is_err());
+
+    let mut model = package.new_model().unwrap();
+    model.create("entry", "Derived", "memory:model").unwrap();
+    model.create("other", "Other", "memory:model").unwrap();
+    model
+        .set("entry", "key", serde_json::json!("alpha"))
+        .unwrap();
+    model.validate().unwrap();
+}
+
+#[test]
+fn containment_with_proxy_resolution_disabled_owns_constructed_objects() {
+    use intersect_model::model::Model;
+    use intersect_model_acceptance::migration_fixture::compile_migrated_schema_fixture;
+    use serde_json::json;
+
+    let text = r##"<ecore:EPackage xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" name="test" nsURI="urn:test">
+      <eClassifiers xsi:type="ecore:EClass" name="Root">
+        <eStructuralFeatures xsi:type="ecore:EReference" name="children" upperBound="-1"
+            eType="#//Child" containment="true" resolveProxies="false"/>
+      </eClassifiers>
+      <eClassifiers xsi:type="ecore:EClass" name="Child"/>
+    </ecore:EPackage>"##;
+
+    let schema = compile_migrated_schema_fixture(text).unwrap();
+    let field = &schema.classes["Root"].features["children"];
+    assert!(field.containment);
+    let mut model = Model::default();
+    let uri = "memory:/model";
+    model.create(&schema, "root", "Root", uri, 0, 1).unwrap();
+    model.create(&schema, "child", "Child", uri, 1, 2).unwrap();
+    model
+        .edit(
+            &schema,
+            &[("root".into(), "children".into(), json!(["child"]))],
+        )
+        .unwrap();
+    model.validate(&schema).unwrap();
+    assert_eq!(model.resources[uri].roots.as_slice(), ["root"]);
+
+    let before = model.clone();
+    assert!(
+        model
+            .edit(
+                &schema,
+                &[("root".into(), "children".into(), json!(["?missing"]))],
+            )
+            .is_err()
+    );
+    assert_eq!(model, before);
+
+    let ordinary_reference = text.replace("containment=\"true\" ", "");
+    let schema = compile_migrated_schema_fixture(&ordinary_reference).unwrap();
+    assert!(
+        schema.classes["Root"]
+            .non_resolving_references
+            .contains("children")
+    );
+    assert!(!schema.classes["Root"].features["children"].containment);
+}
+
+#[test]
 fn upstream_trees_are_imported_without_claiming_execution_support() {
     for text in [
         include_str!(

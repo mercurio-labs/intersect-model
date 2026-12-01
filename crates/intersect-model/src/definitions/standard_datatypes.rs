@@ -63,12 +63,6 @@ fn installed_standard_datatype_source() -> &'static DefinitionSource {
     })
 }
 
-pub(crate) fn is_pinned_standard_ecore(source: &DefinitionSource) -> bool {
-    source.kind == SourceKind::Ecore
-        && source.id == *standard_datatype_source_id()
-        && source.dependencies.is_empty()
-}
-
 pub fn standard_datatype_source() -> DefinitionSource {
     installed_standard_datatype_source().clone()
 }
@@ -78,6 +72,14 @@ pub fn standard_datatype_source() -> DefinitionSource {
 pub fn standard_datatype_source_id() -> &'static SourceId {
     &installed_standard_datatype_source().id
 }
+
+pub(crate) fn is_pinned_standard_ecore(source: &DefinitionSource) -> bool {
+    source.kind == SourceKind::Ecore
+        && source.id.uri == crate::definitions::ecore::ECORE
+        && source.dependencies.is_empty()
+        && source.id == *standard_datatype_source_id()
+}
+
 pub(crate) fn standard_datatype_source_observed(
     observation: &crate::definitions::ecore::ParserObservation<'_, '_>,
 ) -> Result<DefinitionSource, ImportError> {

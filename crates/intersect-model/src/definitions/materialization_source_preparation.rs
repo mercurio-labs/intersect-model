@@ -157,6 +157,7 @@ impl OwnedMaterializationPreparation {
                         observation,
                         None,
                         true,
+                        &inputs.requested,
                     )?;
                     if let Some(mut error) = loading.policy_error.take() {
                         error.span = observation.span(
