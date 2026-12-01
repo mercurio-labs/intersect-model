@@ -26,7 +26,11 @@ jobs:
       - name: Install pinned Rust
         run: rustup toolchain install 1.99.1 --profile minimal
       - name: Fetch locked registry inputs
-        run: cargo fetch --manifest-path tests/model-only/Cargo.toml --locked
+        # Staging resolves each package with every feature, so it also needs
+        # the workspace's optional dependencies in the local registry.
+        run: |
+          cargo fetch --locked
+          cargo fetch --manifest-path tests/model-only/Cargo.toml --locked
       - name: Packaging boundary controls
         run: |
           python -B tools/test_stage_text_packages.py
