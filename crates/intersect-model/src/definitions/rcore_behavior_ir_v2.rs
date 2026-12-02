@@ -641,6 +641,10 @@ impl VerifiedExecutable {
     pub fn program(&self) -> &Program {
         &self.program
     }
+    /// The limits this image was verified under.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
     pub fn type_node(&self, id: TypeId) -> Result<&TypeNode, IrError> {
         self.program
             .types
