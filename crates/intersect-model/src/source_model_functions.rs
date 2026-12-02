@@ -11,7 +11,8 @@ use crate::{
             function_lowering::{SchemaStores, compile_functions_with_schema_stores},
             ir,
             ir_v2::{
-                DataWire, EntrySelection, Limits, TypeId, TypeNode, ValueWire, VerifiedExecutable,
+                DataWire, EntrySelection, Limits, SavedContext, SavedExecutable, TypeId, TypeNode,
+                ValueWire, VerifiedExecutable,
             },
         },
         schema::{Schema, ScopeSchema},
@@ -204,28 +205,95 @@ impl<'a> SourceModelFunction<'a> {
             source_limits,
         )
     }
-    fn compile_many(
+    /// Restore functions that `from_prepared_many` compiled for this same
+    /// definition and these same supplemental sources, and that a host image
+    /// cache kept (`executable().save()`), without compiling them again.
+    /// Results keep the order of `saved`.
+    ///
+    /// The caller vouches for the images as `VerifiedExecutable::load_trusted`
+    /// requires: only a trusted host cache of this compiler's own output, never
+    /// model or network input. Types and control flow are not rechecked. What
+    /// is checked: the supplemental sources as for a compile, that every image
+    /// names exactly the definition's sources plus `additional` (its context
+    /// hash is recomputed from them) under exactly `verification`, and the
+    /// signature rules of a compiled source read. Any failure returns no
+    /// partial batch; a host then compiles with `from_prepared_many`.
+    pub fn from_prepared_saved(
+        definition: &'a PreparedModelDefinition<'_>,
+        additional: Vec<DefinitionSource>,
+        saved: Vec<SavedExecutable>,
+        verification: &Limits,
+        limits: ExecutionLimits,
+    ) -> Result<Vec<Self>, String> {
+        Self::restore_many(
+            definition.schema(),
+            definition.sources(),
+            additional,
+            saved,
+            verification,
+            limits,
+        )
+    }
+    /// The Rcore-package counterpart of `from_prepared_saved`.
+    pub fn from_rcore_saved(
+        package: &'a RcorePackage,
+        additional: Vec<DefinitionSource>,
+        saved: Vec<SavedExecutable>,
+        verification: &Limits,
+        limits: ExecutionLimits,
+    ) -> Result<Vec<Self>, String> {
+        Self::restore_many(
+            package.schema(),
+            package.sources(),
+            additional,
+            saved,
+            verification,
+            limits,
+        )
+    }
+    fn restore_many(
         schema: &'a Schema,
         original: &DefinitionBundle,
         additional: Vec<DefinitionSource>,
-        selections: &[EntrySelection],
+        saved: Vec<SavedExecutable>,
         verification: &Limits,
         limits: ExecutionLimits,
-        source_limits: ParseLimits,
     ) -> Result<Vec<Self>, String> {
-        if selections.len() > verification.scalar.max_work
-            || selections.len() > verification.max_functions
-        {
+        if saved.len() > verification.scalar.max_work || saved.len() > verification.max_functions {
             return Err("Source read entry count exceeds compiler work limit".into());
         }
-        for selection in selections {
-            crate::definitions::rcore_behavior::ir_v2::preflight_selection(selection, verification)
-                .map_err(|error| error.to_string())?;
+        let bundle = Self::assemble(original, additional, verification)?;
+        if saved.is_empty() {
+            return Ok(vec![]);
         }
-        crate::definitions::metadata_limits::serialized_size(
-            selections,
-            verification.scalar.max_source_bytes,
-        )?;
+        let checked = ScopeSchema::prepare_observed(schema, &InvocationContext::default())?;
+        // One bundle context for the batch: its hash is computed once.
+        let mut context = SavedContext::new(&bundle);
+        let mut output = Vec::with_capacity(saved.len());
+        for image in saved {
+            let executable = VerifiedExecutable::load_trusted_in(image, &mut context)
+                .map_err(|error| format!("Saved source read refused: {error}"))?;
+            if executable.limits() != verification {
+                return Err("Saved source read was verified under other limits".into());
+            }
+            check_signature(&executable, &checked)?;
+            output.push(Self {
+                schema,
+                bundle: bundle.clone(),
+                executable,
+                limits: limits.clone(),
+            });
+        }
+        Ok(output)
+    }
+    /// The definition's sources followed by `additional`, checked as every
+    /// compile and restore requires: bounded, behavior kind only, and no
+    /// replacement of an existing source.
+    fn assemble(
+        original: &DefinitionBundle,
+        additional: Vec<DefinitionSource>,
+        verification: &Limits,
+    ) -> Result<std::sync::Arc<DefinitionBundle>, String> {
         ir::preflight_bundle(original, &verification.scalar).map_err(|error| error.to_string())?;
         if additional.len() > verification.scalar.max_work {
             return Err("Supplemental source count exceeds compiler work limit".into());
@@ -262,7 +330,31 @@ impl<'a> SourceModelFunction<'a> {
         bundle.sources.extend(additional.sources);
         ir::preflight_bundle(&bundle, &verification.scalar).map_err(|error| error.to_string())?;
         bundle.validate()?;
-        let bundle = std::sync::Arc::new(bundle);
+        Ok(std::sync::Arc::new(bundle))
+    }
+    fn compile_many(
+        schema: &'a Schema,
+        original: &DefinitionBundle,
+        additional: Vec<DefinitionSource>,
+        selections: &[EntrySelection],
+        verification: &Limits,
+        limits: ExecutionLimits,
+        source_limits: ParseLimits,
+    ) -> Result<Vec<Self>, String> {
+        if selections.len() > verification.scalar.max_work
+            || selections.len() > verification.max_functions
+        {
+            return Err("Source read entry count exceeds compiler work limit".into());
+        }
+        for selection in selections {
+            crate::definitions::rcore_behavior::ir_v2::preflight_selection(selection, verification)
+                .map_err(|error| error.to_string())?;
+        }
+        crate::definitions::metadata_limits::serialized_size(
+            selections,
+            verification.scalar.max_source_bytes,
+        )?;
+        let bundle = Self::assemble(original, additional, verification)?;
         let mut groups = std::collections::BTreeMap::new();
         for (index, selection) in selections.iter().enumerate() {
             groups

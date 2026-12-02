@@ -305,4 +305,111 @@ mod batch {
         assert_eq!(package.sources(), &original);
         Ok(())
     }
+    #[test]
+    fn saved_batch_restores_what_was_compiled_and_refuses_another_context() -> Result<(), String> {
+        let package =
+            compile_rcore_at("memory:model.rcore", portable::MODEL).map_err(|e| e.to_string())?;
+        let original = package.sources().clone();
+        let a = source(&package, "memory:a.rcore", A);
+        let b = source(&package, "memory:b.rcore", B);
+        let mut bundle = original.clone();
+        bundle.sources.extend([a.clone(), b.clone()]);
+        let entries = [
+            select(&bundle, &b, "second")?,
+            select(&bundle, &a, "label")?,
+            select(&bundle, &a, "has")?,
+        ];
+        let compiled = SourceModelFunction::from_rcore_many(
+            &package,
+            vec![a.clone(), b.clone()],
+            &entries,
+            &Limits::default(),
+            ExecutionLimits::default(),
+            Default::default(),
+        )?;
+        // A host cache keeps the images as text and reads them back.
+        let text = serde_json::to_string(
+            &compiled
+                .iter()
+                .map(|function| function.executable().save())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| e.to_string())?;
+        let restore = |additional: Vec<DefinitionSource>, limits: &Limits| {
+            SourceModelFunction::from_rcore_saved(
+                &package,
+                additional,
+                serde_json::from_str(&text).map_err(|e| e.to_string())?,
+                limits,
+                ExecutionLimits::default(),
+            )
+        };
+        let restored = restore(vec![a.clone(), b.clone()], &Limits::default())?;
+        assert_eq!(restored.len(), compiled.len());
+        assert!(std::ptr::eq(restored[0].sources(), restored[1].sources()));
+        assert!(std::ptr::eq(restored[0].schema(), package.schema()));
+        let mut model = package.new_model().map_err(|e| e.to_string())?;
+        model.create("a", "Node", "memory:objects")?;
+        model.create("b", "Child", "memory:objects")?;
+        model.set("a", "name", json!("label-a"))?;
+        model.set("a", "next", json!("b"))?;
+        for ((restored, compiled), expected) in
+            restored
+                .iter()
+                .zip(&compiled)
+                .zip([json!("second"), json!("label-a"), json!(true)])
+        {
+            assert_eq!(
+                restored.executable().program(),
+                compiled.executable().program()
+            );
+            assert_eq!(restored.sources(), compiled.sources());
+            let result =
+                restored.invoke_model(&*model, "a", vec![], &mut QueryBudget::new(1_000_000))?;
+            let DataWire::Scalar(value) = result.data else {
+                return Err("Non-scalar restored result".into());
+            };
+            assert_eq!(value.payload, expected);
+        }
+        // The images name both supplemental sources: fewer, more, or other text is refused.
+        assert!(restore(vec![a.clone()], &Limits::default()).is_err());
+        let c = source(
+            &package,
+            "memory:c.rcore",
+            "rcore 1; package batch.c version \"1\";",
+        );
+        assert!(restore(vec![a.clone(), b.clone(), c], &Limits::default()).is_err());
+        let changed = source(&package, "memory:a.rcore", &format!("{A} "));
+        assert!(restore(vec![changed, b.clone()], &Limits::default()).is_err());
+        // The supplemental sources are checked as for a compile.
+        let mut stale = a.clone();
+        stale.text.push(' ');
+        assert!(restore(vec![stale, b.clone()], &Limits::default()).is_err());
+        let mut replacement = a.clone();
+        replacement.id.uri = package.entry().uri.clone();
+        assert!(restore(vec![replacement, b.clone()], &Limits::default()).is_err());
+        // Images verified under one set of limits are not accepted under another.
+        let other = Limits {
+            max_types: Limits::default().max_types - 1,
+            ..Default::default()
+        };
+        assert!(restore(vec![a.clone(), b.clone()], &other).is_err());
+        let low = Limits {
+            max_functions: 2,
+            ..Default::default()
+        };
+        assert!(restore(vec![a.clone(), b.clone()], &low).is_err());
+        assert!(
+            SourceModelFunction::from_rcore_saved(
+                &package,
+                vec![a, b],
+                vec![],
+                &Limits::default(),
+                ExecutionLimits::default(),
+            )?
+            .is_empty()
+        );
+        assert_eq!(package.sources(), &original);
+        Ok(())
+    }
 }
