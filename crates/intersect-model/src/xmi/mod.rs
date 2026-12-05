@@ -127,6 +127,28 @@ impl XmiFormat {
         model: &crate::core::frozen::Model,
         selected: Option<&[String]>,
     ) -> Result<Vec<Resource>, String> {
+        self.encode_frozen_documents(model, selected, &BTreeMap::new())
+    }
+
+    /// Export the specified resources under host-assigned document URIs.
+    /// References between exported documents use these locations; references
+    /// to retained resources use their original URIs. Model identities and
+    /// resource provenance are preserved in the XMI extension.
+    pub fn encode_frozen_named(
+        &self,
+        model: &crate::core::frozen::Model,
+        documents: &BTreeMap<String, String>,
+    ) -> Result<Vec<Resource>, String> {
+        let selected: Vec<_> = documents.keys().cloned().collect();
+        self.encode_frozen_documents(model, Some(&selected), documents)
+    }
+
+    fn encode_frozen_documents(
+        &self,
+        model: &crate::core::frozen::Model,
+        selected: Option<&[String]>,
+        documents: &BTreeMap<String, String>,
+    ) -> Result<Vec<Resource>, String> {
         let metamodel = model.metamodel();
         // A frozen model exists only validated (its constructors validate,
         // or load the host's own validated snapshot): it is the evidence the
@@ -138,6 +160,7 @@ impl XmiFormat {
             selected,
             &FormatContext::default(),
             Rules::Frozen(metamodel),
+            documents,
         )
     }
     /// Decode `resources` on top of `retained` (whose resources the XMI may
@@ -1529,7 +1552,14 @@ fn encode(
     selected: Option<&[String]>,
     context: &FormatContext<'_>,
 ) -> Result<Vec<Resource>, String> {
-    encode_with_rules(schema, model, selected, context, Rules::Shared)
+    encode_with_rules(
+        schema,
+        model,
+        selected,
+        context,
+        Rules::Shared,
+        &BTreeMap::new(),
+    )
 }
 fn encode_with_rules(
     schema: &Schema,
@@ -1537,6 +1567,7 @@ fn encode_with_rules(
     selected: Option<&[String]>,
     context: &FormatContext<'_>,
     rules: Rules<'_>,
+    documents: &BTreeMap<String, String>,
 ) -> Result<Vec<Resource>, String> {
     profile(schema, context)?;
     // A frozen model was validated by the frozen engine (`encode_frozen`).
@@ -1552,12 +1583,18 @@ fn encode_with_rules(
         resource_uri(uri)?;
         names.insert(
             uri,
-            if selected.is_some() {
+            if let Some(name) = documents.get(uri) {
+                resource_uri(name)?;
+                name.clone()
+            } else if selected.is_some() {
                 uri.to_owned()
             } else {
                 format!("resource-{i:04}.xmi")
             },
         );
+    }
+    if !documents.is_empty() && names.values().collect::<BTreeSet<_>>().len() != names.len() {
+        return Err("XMI document names collide with another output or retained resource".into());
     }
     if names.is_empty() {
         return Ok(Vec::new());

@@ -3071,6 +3071,7 @@
     "function intersect_model::tree_iterator_conversion::TreeIteratorConverter::start": "5c9c99f2c8a17baa41d2e3cf7dc1ecf0289b61e5d84cf873f18374641c1d4592",
     "function intersect_model::xmi::XmiFormat::decode_frozen": "97edd93eadf087a003b47bfa655db10679def5e29158dd0d2f4e1d4e43b1ddad",
     "function intersect_model::xmi::XmiFormat::encode_frozen": "787e4c579dd4f424b04ed2374d69331eb5026112d7ee3abae6b0d68fff4c2b98",
+    "function intersect_model::xmi::XmiFormat::encode_frozen_named": "624b9e7933c243b5546998f32e93b87d13744e47b0e7519092c1ebc8cb43a037",
     "macro intersect_model::logical_size": "4733de871684ecccd7036a8d23ced4d99b36ef60c121fbddb1a9009f1753778d",
     "serde intersect_model::class_conversion::Component": "cb225f6ade835ab93505851d59c4a9a21893dc700dda12e57b4e701e2e75045d",
     "serde intersect_model::class_conversion::Descriptor": "a4a4580f64db9e39614e5708207a2ec393940303a172f5409453103e76df7738",
