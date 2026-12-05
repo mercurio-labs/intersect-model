@@ -141,6 +141,15 @@ fn redefined_lower_bound_features_export_and_round_trip() -> Result<(), String> 
     let decoded = XmiFormat.decode_frozen(&mm, &resources, Some(&library))?;
     assert_eq!(decoded.to_model().map_err(err)?, materialized);
 
+    // A host can move a document on disk without changing its logical identity.
+    let named = [(USER.to_owned(), "nested/user.sysml.xmi".to_owned())].into();
+    let relocated = XmiFormat.encode_frozen_named(&model, &named)?;
+    assert!(text(&relocated, "nested/user.sysml.xmi")?.contains("href="));
+    let decoded = XmiFormat.decode_frozen(&mm, &relocated, Some(&library))?;
+    assert_eq!(decoded.to_model().map_err(err)?, materialized);
+    let collision = [(USER.to_owned(), LIBRARY.to_owned())].into();
+    assert!(XmiFormat.encode_frozen_named(&model, &collision).is_err());
+
     // Every resource at once, without a retained library.
     let all = XmiFormat.encode_frozen(&model, None)?;
     assert_eq!(all.len(), 2);
