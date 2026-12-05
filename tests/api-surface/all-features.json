@@ -3071,6 +3071,7 @@
     "function intersect_model::tree_iterator_conversion::TreeIteratorConverter::start",
     "function intersect_model::xmi::XmiFormat::decode_frozen",
     "function intersect_model::xmi::XmiFormat::encode_frozen",
+    "function intersect_model::xmi::XmiFormat::encode_frozen_named",
     "macro intersect_model::logical_size",
     "module intersect_model",
     "module intersect_model::api",
